@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -45,5 +46,28 @@ func TestSaveOriginalTitle(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(dir, "video.txt"))
 	if err != nil || string(data) != "원본 제목" {
 		t.Fatalf("unexpected sidecar: err=%v data=%q", err, data)
+	}
+	p, err := SaveOriginalTitlePath(media, "원본 제목")
+	if err != nil || p != filepath.Join(dir, "video.txt") {
+		t.Fatalf("expected reused sidecar path, got p=%q err=%v", p, err)
+	}
+}
+
+func TestFormatRemoteFolder(t *testing.T) {
+	ts := time.Date(2026, 12, 25, 18, 5, 6, 0, time.FixedZone("KST", 9*3600))
+	got := FormatRemoteFolder(ts, 9911, "채널/명", "fallback", "제목: 테스트*")
+	want := "[2026-12-25 18_05_06] 채널명 제목 테스트 (9911)"
+	if got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+
+	longTitle := strings.Repeat("가나다라마바사아자차", 20)
+	longA := FormatRemoteFolder(ts, 9911, "채널", "fallback", longTitle+"A")
+	longB := FormatRemoteFolder(ts, 9911, "채널", "fallback", longTitle+"B")
+	if len(longA) > 255 || !utf8.ValidString(longA) || !strings.HasSuffix(longA, " (9911)") {
+		t.Fatalf("invalid truncated folder: len=%d valid=%v name=%s", len(longA), utf8.ValidString(longA), longA)
+	}
+	if longA == longB {
+		t.Fatalf("expected distinct hash suffixes for distinct long titles: %s", longA)
 	}
 }

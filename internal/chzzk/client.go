@@ -219,6 +219,8 @@ type LiveDetail struct {
 	ChannelName           string
 	LiveTitle             string
 	LiveCategory          string
+	OpenDate              string
+	OpenTime              time.Time
 	Adult                 bool
 	TimeMachineActive     *bool
 	MembershipBenefitType string
@@ -455,6 +457,7 @@ func (c *Client) GetLiveDetail(ctx context.Context, channelID string) (*LiveDeta
 		LiveID                int64   `json:"liveId"`
 		LiveTitle             *string `json:"liveTitle"`
 		LiveCategory          *string `json:"liveCategory"`
+		OpenDate              *string `json:"openDate"`
 		Adult                 bool    `json:"adult"`
 		TimeMachineActive     *bool   `json:"timeMachineActive"`
 		MembershipBenefitType *string `json:"membershipBenefitType"`
@@ -480,6 +483,10 @@ func (c *Client) GetLiveDetail(ctx context.Context, channelID string) (*LiveDeta
 	if raw.LiveCategory != nil {
 		detail.LiveCategory = *raw.LiveCategory
 	}
+	if raw.OpenDate != nil {
+		detail.OpenDate = strings.TrimSpace(*raw.OpenDate)
+		detail.OpenTime = ParseOpenDate(detail.OpenDate)
+	}
 	if raw.MembershipBenefitType != nil {
 		detail.MembershipBenefitType = *raw.MembershipBenefitType
 	}
@@ -494,4 +501,26 @@ func (c *Client) GetLiveDetail(ctx context.Context, channelID string) (*LiveDeta
 		detail.SourcePaths = BuildSourcePaths(pb.Media)
 	}
 	return detail, nil
+}
+
+var kstZone = time.FixedZone("KST", 9*3600)
+
+// ParseOpenDate parses CHZZK's openDate field into a timestamp in KST (or its explicit zone).
+// Returns the zero time if the value is empty or unrecognized.
+func ParseOpenDate(raw string) time.Time {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t
+		}
+	}
+	for _, layout := range []string{"2006-01-02 15:04:05", "2006-01-02T15:04:05"} {
+		if t, err := time.ParseInLocation(layout, s, kstZone); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
 }

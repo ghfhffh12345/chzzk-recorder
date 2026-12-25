@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -95,6 +96,35 @@ func ShortenSegmentTemplate(baseName, ext string) (string, bool) {
 		trimmed = "recording"
 	}
 	return fmt.Sprintf("%s_%s%s", trimmed, hash, suffix), true
+}
+
+// FormatRemoteFolder builds a safe, <=255-UTF-8-byte remote folder name:
+// "[YYYY-MM-DD HH_MM_SS] <channel> <title> (<liveID>)".
+// When truncated, an 8-char SHA-256 hash is inserted before " (<liveID>)".
+func FormatRemoteFolder(ts time.Time, liveID int64, channelName, channelFallback, liveTitle string) string {
+	safeTime := ts.Format("2006-01-02 15_04_05")
+	ch := SanitizeFilenameComponent(channelName, channelFallback)
+	title := SanitizeFilenameComponent(liveTitle, "untitled")
+	prefix := fmt.Sprintf("[%s] %s %s", safeTime, ch, title)
+	suffix := ""
+	if liveID > 0 {
+		suffix = fmt.Sprintf(" (%d)", liveID)
+	}
+	full := prefix + suffix
+	if len(full) <= maxFilenameBytes {
+		return strings.Trim(full, " .")
+	}
+	sum := sha256.Sum256([]byte(full))
+	hash := hex.EncodeToString(sum[:])[:maxHashLen]
+	maxPrefix := maxFilenameBytes - (len(suffix) + maxHashLen + 1)
+	if maxPrefix < 1 {
+		maxPrefix = 1
+	}
+	trimmed := strings.Trim(truncateUTF8(prefix, maxPrefix), " .")
+	if trimmed == "" {
+		trimmed = "live"
+	}
+	return fmt.Sprintf("%s_%s%s", trimmed, hash, suffix)
 }
 
 func truncateUTF8(s string, maxBytes int) string {
@@ -240,6 +270,13 @@ func EscapeFFmpegSegmentPath(full string) string {
 
 // SaveOriginalTitle writes a UTF-8 .txt sidecar when the output filename had to be shortened.
 func SaveOriginalTitle(mediaPath, title string) error {
+	_, err := SaveOriginalTitlePath(mediaPath, title)
+	return err
+}
+
+// SaveOriginalTitlePath writes a UTF-8 .txt sidecar (or reuses an identical one)
+// and returns the sidecar path.
+func SaveOriginalTitlePath(mediaPath, title string) (string, error) {
 	dir := filepath.Dir(mediaPath)
 	name := strings.TrimSuffix(filepath.Base(mediaPath), ".part")
 	stem := strings.TrimSuffix(name, filepath.Ext(name))
@@ -256,18 +293,21 @@ func SaveOriginalTitle(mediaPath, title string) error {
 		if err != nil {
 			if errors.Is(err, os.ErrExist) {
 				if existing, rerr := os.ReadFile(sidecarPath); rerr == nil && string(existing) == title {
-					return nil
+					return sidecarPath, nil
 				}
 				continue
 			}
-			return err
+			return "", err
 		}
 		_, werr := f.WriteString(title)
 		cerr := f.Close()
 		if werr != nil {
-			return werr
+			return "", werr
 		}
-		return cerr
+		if cerr != nil {
+			return "", cerr
+		}
+		return sidecarPath, nil
 	}
-	return fmt.Errorf("could not create title sidecar for %s", stem)
+	return "", fmt.Errorf("could not create title sidecar for %s", stem)
 }

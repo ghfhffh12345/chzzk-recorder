@@ -448,3 +448,195 @@ func TestEndToEndLLHLSPartFallbackAndDiscontinuitySplit(t *testing.T) {
 		t.Fatalf("expected >=2 split .ts files across discontinuity boundary, got %d", tsCount)
 	}
 }
+
+func TestReadSegmentListFiles(t *testing.T) {
+	dir := t.TempDir()
+	csvPath := filepath.Join(dir, "seglist.csv")
+	content := "\"chunk,1.ts\",0.0,1.0\nchunk2.ts,1.0,2.0\npartial_unterminated.ts,2.0"
+	if err := os.WriteFile(csvPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := readSegmentListFiles(csvPath, dir)
+	want := []string{
+		filepath.Join(dir, "chunk,1.ts"),
+		filepath.Join(dir, "chunk2.ts"),
+	}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("got %#v want %#v", got, want)
+	}
+}
+
+func TestRcloneRequiresSplit(t *testing.T) {
+	_, err := New(Options{
+		ChannelID:  "chan",
+		OutputDir:  t.TempDir(),
+		Format:     "ts",
+		RcloneDest: "testremote:chzzk",
+		SplitMinutes: 0,
+	})
+	if err == nil || !strings.Contains(err.Error(), "--split") {
+		t.Fatalf("expected error requiring --split >= 1, got %v", err)
+	}
+}
+
+func TestEndToEndRcloneSegmentUploadAndDelete(t *testing.T) {
+	rcloneBin, err := exec.LookPath("rclone")
+	if err != nil {
+		t.Skip("rclone not available")
+	}
+
+	hlsDir := t.TempDir()
+	initData, segFiles := generateTestFMP4HLS(t, hlsDir)
+	segBytes := make(map[string][]byte)
+	for _, name := range segFiles {
+		b, rerr := os.ReadFile(filepath.Join(hlsDir, name))
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		segBytes[name] = b
+	}
+
+	longTitle := strings.Repeat("장문제목테스트_", 20)
+	var srvURL string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/service/v3/channels/rcchan/live-detail", func(w http.ResponseWriter, r *http.Request) {
+		pb := map[string]any{
+			"media": []map[string]any{
+				{"mediaId": "HLS", "protocol": "HLS", "path": srvURL + "/master.m3u8"},
+			},
+		}
+		pbBytes, _ := json.Marshal(pb)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": 200,
+			"content": map[string]any{
+				"status":            "OPEN",
+				"liveId":            777,
+				"openDate":          "2026-12-25 18:05:06",
+				"liveTitle":         longTitle,
+				"adult":             false,
+				"timeMachineActive": false,
+				"channel":           map[string]any{"channelName": "테스터"},
+				"livePlaybackJson":  string(pbBytes),
+			},
+		})
+	})
+	mux.HandleFunc("/master.m3u8", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360,FRAME-RATE=30.000,CODECS=\"avc1.64001f,mp4a.40.2\"\n%s/360p/index.m3u8\n", srvURL)
+	})
+	mux.HandleFunc("/360p/index.m3u8", func(w http.ResponseWriter, r *http.Request) {
+		var b strings.Builder
+		b.WriteString("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n")
+		fmt.Fprintf(&b, "#EXT-X-MAP:URI=\"%s/360p/init.mp4\"\n", srvURL)
+		for _, name := range segFiles {
+			fmt.Fprintf(&b, "#EXTINF:1.000,\n%s/360p/%s\n", srvURL, name)
+		}
+		b.WriteString("#EXT-X-ENDLIST\n")
+		_, _ = w.Write([]byte(b.String()))
+	})
+	mux.HandleFunc("/360p/init.mp4", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(initData) })
+	mux.HandleFunc("/360p/", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(segBytes[filepath.Base(r.URL.Path)])
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	srvURL = srv.URL
+
+	outDir := t.TempDir()
+	remoteRoot := t.TempDir()
+	cfgPath := filepath.Join(t.TempDir(), "rclone.conf")
+	cfgContent := fmt.Sprintf("[testremote]\ntype = alias\nremote = %s\n", remoteRoot)
+	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reportPath := filepath.Join(t.TempDir(), "report.jsonl")
+
+	rec, err := New(Options{
+		ChannelID:         "rcchan",
+		OutputDir:         outDir,
+		Format:            "ts",
+		Quality:           "best",
+		SplitMinutes:      1,
+		Once:              true,
+		Duration:          6 * time.Second,
+		APIBaseURL:        srv.URL + "/service/v3/channels/%s/live-detail",
+		ReportPath:        reportPath,
+		Quiet:             true,
+		Out:               os.Stderr,
+		RcloneDest:        "testremote:chzzk",
+		RclonePath:        rcloneBin,
+		RcloneConfig:      cfgPath,
+		RcloneConcurrency: 2,
+		RcloneTimeout:     30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	rec.splitSecondsOverride = 1
+
+	if err := rec.Run(context.Background()); err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if abandoned := rec.Drain(context.Background()); abandoned != 0 {
+		t.Fatalf("expected 0 abandoned uploads, got %d", abandoned)
+	}
+	_ = rec.Close()
+
+	// Local output directory must have no leftover .ts or .txt files.
+	localEntries, err := os.ReadDir(outDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range localEntries {
+		if strings.HasSuffix(e.Name(), ".ts") || strings.HasSuffix(e.Name(), ".txt") {
+			t.Fatalf("expected uploaded local file deleted, still found: %s", e.Name())
+		}
+	}
+
+	// Remote folder must use openDate timestamp + (liveID) and contain >=2 .ts and matching .txt sidecars.
+	chzzkDir := filepath.Join(remoteRoot, "chzzk")
+	remoteDirs, err := os.ReadDir(chzzkDir)
+	if err != nil {
+		t.Fatalf("read remote chzzk dir: %v", err)
+	}
+	if len(remoteDirs) != 1 || !remoteDirs[0].IsDir() {
+		t.Fatalf("expected exactly 1 broadcast subfolder, got %v", remoteDirs)
+	}
+	folderName := remoteDirs[0].Name()
+	if !strings.HasPrefix(folderName, "[2026-12-25 18_05_06] 테스터 ") || !strings.HasSuffix(folderName, " (777)") {
+		t.Fatalf("unexpected remote folder name: %q", folderName)
+	}
+	uploadedEntries, err := os.ReadDir(filepath.Join(chzzkDir, folderName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tsCount, txtCount := 0, 0
+	for _, e := range uploadedEntries {
+		if strings.HasSuffix(e.Name(), ".ts") {
+			if st, serr := os.Stat(filepath.Join(chzzkDir, folderName, e.Name())); serr == nil && st.Size() > 0 {
+				tsCount++
+			}
+		}
+		if strings.HasSuffix(e.Name(), ".txt") {
+			data, rerr := os.ReadFile(filepath.Join(chzzkDir, folderName, e.Name()))
+			if rerr == nil && string(data) == longTitle {
+				txtCount++
+			}
+		}
+	}
+	if tsCount < 2 || txtCount != tsCount {
+		t.Fatalf("expected >=2 uploaded .ts and matching .txt sidecars, got ts=%d txt=%d", tsCount, txtCount)
+	}
+
+	repBytes, err := os.ReadFile(reportPath)
+	if err != nil {
+		t.Fatalf("read report: %v", err)
+	}
+	repText := string(repBytes)
+	if !strings.Contains(repText, `"kind":"rclone_upload"`) || !strings.Contains(repText, `"state":"succeeded"`) {
+		t.Fatalf("expected rclone_upload succeeded events in report: %s", repText)
+	}
+	if strings.Contains(repText, "testremote:chzzk") || strings.Contains(repText, remoteRoot) || strings.Contains(repText, "http://") {
+		t.Fatalf("report leaked remote path or URL: %s", repText)
+	}
+}

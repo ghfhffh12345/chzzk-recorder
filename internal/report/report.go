@@ -32,9 +32,12 @@ type Event struct {
 	Status            int     `json:"status,omitempty"`
 	Sequence          *uint64 `json:"sequence,omitempty"`
 	Playlist          string  `json:"playlist,omitempty"`
-	RequestedSeconds  *int    `json:"requested_seconds,omitempty"`
+	RequestedSeconds  *int     `json:"requested_seconds,omitempty"`
 	AvailableSeconds  *float64 `json:"available_seconds,omitempty"`
-	TimeMachineActive *bool   `json:"time_machine_active,omitempty"`
+	TimeMachineActive *bool    `json:"time_machine_active,omitempty"`
+	FileName          string   `json:"file_name,omitempty"`
+	Bytes             *int64   `json:"bytes,omitempty"`
+	Attempt           *int     `json:"attempt,omitempty"`
 }
 
 // Writer appends validated JSONL continuity events to disk.

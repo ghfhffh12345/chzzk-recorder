@@ -95,7 +95,7 @@ func TestGetLiveDetailAndRedirectBlocked(t *testing.T) {
 			http.Redirect(w, r, "https://other.example/steal", http.StatusFound)
 		default:
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"code":200,"content":{"status":"OPEN","liveId":42,"liveTitle":"테스트 방송","adult":false,"timeMachineActive":true,"channel":{"channelName":"테스터"},"livePlaybackJson":"{\"media\":[{\"mediaId\":\"LLHLS\",\"protocol\":\"HLS\",\"path\":\"https://nvelop-livecloud.pstatic.net/a/b.m3u8\"}]}"}}`))
+			_, _ = w.Write([]byte(`{"code":200,"content":{"status":"OPEN","liveId":42,"openDate":"2026-12-25 18:05:06","liveTitle":"테스트 방송","adult":false,"timeMachineActive":true,"channel":{"channelName":"테스터"},"livePlaybackJson":"{\"media\":[{\"mediaId\":\"LLHLS\",\"protocol\":\"HLS\",\"path\":\"https://nvelop-livecloud.pstatic.net/a/b.m3u8\"}]}"}}`))
 		}
 	}))
 	defer srv.Close()
@@ -109,6 +109,12 @@ func TestGetLiveDetailAndRedirectBlocked(t *testing.T) {
 	}
 	if detail.Status != StatusOpen || detail.LiveID != 42 || detail.ChannelName != "테스터" {
 		t.Fatalf("unexpected detail: %+v", detail)
+	}
+	if detail.OpenDate != "2026-12-25 18:05:06" || detail.OpenTime.IsZero() {
+		t.Fatalf("expected parsed openDate, got raw=%q time=%v", detail.OpenDate, detail.OpenTime)
+	}
+	if got := detail.OpenTime.Format("2006-01-02 15_04_05"); got != "2026-12-25 18_05_06" {
+		t.Fatalf("unexpected formatted OpenTime: %s", got)
 	}
 	if len(detail.SourcePaths) != 2 { // korean llhls + akamai probe
 		t.Fatalf("expected 2 source paths, got %d", len(detail.SourcePaths))
@@ -130,5 +136,22 @@ func TestRedactAndSanitizeCookie(t *testing.T) {
 	}
 	if !strings.Contains(got, "[URL livecloud.pstatic.net]") {
 		t.Fatalf("Redact lost host info: %s", got)
+	}
+}
+
+func TestParseOpenDate(t *testing.T) {
+	t1 := ParseOpenDate("2026-12-25 18:00:00")
+	if t1.IsZero() {
+		t.Fatalf("expected valid time for CHZZK openDate")
+	}
+	if _, off := t1.Zone(); off != 9*3600 {
+		t.Fatalf("expected KST offset +09:00, got %d", off)
+	}
+	t2 := ParseOpenDate("2026-12-25T09:00:00Z")
+	if t2.IsZero() || !t2.Equal(t1) {
+		t.Fatalf("expected RFC3339 time equal to KST: %v vs %v", t2, t1)
+	}
+	if !ParseOpenDate("").IsZero() || !ParseOpenDate("not-a-date").IsZero() {
+		t.Fatalf("expected zero time for invalid openDate")
 	}
 }

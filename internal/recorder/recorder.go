@@ -3,6 +3,7 @@ package recorder
 import (
 	"bufio"
 	"context"
+	"encoding/csv"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +21,7 @@ import (
 	"chzzk-recorder/internal/chzzk"
 	"chzzk-recorder/internal/continuity"
 	"chzzk-recorder/internal/hls"
+	"chzzk-recorder/internal/rclone"
 	"chzzk-recorder/internal/report"
 )
 
@@ -55,6 +57,15 @@ type Options struct {
 	APIBaseURL     string // optional override for testing
 	Quiet          bool
 	Out            io.Writer
+
+	RcloneDest        string
+	RclonePath        string
+	RcloneConfig      string
+	RcloneArgs        string
+	RcloneConcurrency int
+	RcloneTimeout     time.Duration // 0 means unlimited wait during Drain; negative uses rclone.DefaultDrainTimeout.
+	RcloneRunner      rclone.Runner
+	RcloneSkipProbe   bool
 }
 
 // Progress holds live FFmpeg recording metrics.
@@ -76,7 +87,10 @@ type Recorder struct {
 	api      *chzzk.Client
 	cdnHTTP  *http.Client
 	reporter *report.Writer
+	uploader *rclone.Uploader
 	out      io.Writer
+
+	splitSecondsOverride int
 
 	logMu    sync.Mutex
 	progMu   sync.Mutex
@@ -138,17 +152,60 @@ func New(opts Options) (*Recorder, error) {
 		}
 	}
 
-	return &Recorder{
+	r := &Recorder{
 		opts:     opts,
 		api:      api,
 		cdnHTTP:  &http.Client{Timeout: 10 * time.Second},
 		reporter: rep,
 		out:      opts.Out,
-	}, nil
+	}
+
+	if dest := strings.TrimSpace(opts.RcloneDest); dest != "" {
+		if opts.SplitMinutes <= 0 {
+			_ = rep.Close()
+			return nil, errors.New("--rclone-dest requires --split >= 1")
+		}
+		up, uerr := rclone.New(rclone.Config{
+			Dest:         dest,
+			RclonePath:   opts.RclonePath,
+			ConfigPath:   opts.RcloneConfig,
+			ExtraArgs:    opts.RcloneArgs,
+			Concurrency:  opts.RcloneConcurrency,
+			DrainTimeout: opts.RcloneTimeout,
+			Runner:       opts.RcloneRunner,
+			SkipProbe:    opts.RcloneSkipProbe,
+			OnEvent: func(ev report.Event) {
+				ev.ChannelID = r.opts.ChannelID
+				r.reporter.Write(ev)
+			},
+			OnLog: func(level, msg string) {
+				r.logf(level, "%s", msg)
+			},
+		})
+		if uerr != nil {
+			_ = rep.Close()
+			return nil, uerr
+		}
+		r.uploader = up
+	}
+
+	return r, nil
 }
 
-// Close releases optional report resources.
+// Drain waits for pending rclone uploads until ctx is cancelled or RcloneTimeout expires.
+// Returns the number of abandoned (un-uploaded) files.
+func (r *Recorder) Drain(ctx context.Context) int {
+	if r.uploader == nil {
+		return 0
+	}
+	return r.uploader.Drain(ctx)
+}
+
+// Close drains any remaining uploads and releases optional report resources.
 func (r *Recorder) Close() error {
+	if r.uploader != nil {
+		r.uploader.Drain(context.Background())
+	}
 	return r.reporter.Close()
 }
 
@@ -198,6 +255,7 @@ func (r *Recorder) Run(ctx context.Context) error {
 		failures      int
 		bufDir        string
 		bufLiveID     int64
+		remoteFolders = make(map[int64]string)
 	)
 	defer func() {
 		if bufDir != "" {
@@ -264,6 +322,15 @@ func (r *Recorder) Run(ctx context.Context) error {
 			lookbackUsed = false
 			failures = 0
 		}
+		remoteFolder := remoteFolders[detail.LiveID]
+		if r.uploader != nil && remoteFolder == "" {
+			folderTS := detail.OpenTime
+			if folderTS.IsZero() {
+				folderTS = time.Now()
+			}
+			remoteFolder = FormatRemoteFolder(folderTS, detail.LiveID, detail.ChannelName, r.opts.ChannelID, detail.LiveTitle)
+			remoteFolders[detail.LiveID] = remoteFolder
+		}
 
 		sel, err := r.resolveInitialVariant(ctx, detail, resume)
 		if err != nil {
@@ -300,7 +367,7 @@ func (r *Recorder) Run(ctx context.Context) error {
 			lookback = r.opts.Lookback
 		}
 
-		res, attemptErr := r.recordAttempt(ctx, detail, sel, resume, lookback, bufDir)
+		res, attemptErr := r.recordAttempt(ctx, detail, sel, resume, lookback, bufDir, remoteFolder)
 		lookbackUsed = true
 		if attemptErr != nil && ctx.Err() == nil {
 			r.logf("error", "recording attempt failed: %v", attemptErr)
@@ -465,6 +532,7 @@ func (r *Recorder) recordAttempt(
 	resume *continuity.ResumeState,
 	lookback time.Duration,
 	bufDir string,
+	remoteFolder string,
 ) (continuity.Result, error) {
 	channelName := SanitizeFilenameComponent(detail.ChannelName, r.opts.ChannelID)
 	liveTitle := SanitizeFilenameComponent(detail.LiveTitle, "untitled")
@@ -474,11 +542,15 @@ func (r *Recorder) recordAttempt(
 	baseName := fmt.Sprintf("[%s] %s %s", safeTime, channelName, liveTitle)
 
 	splitSeconds := r.opts.SplitMinutes * 60
+	if r.splitSecondsOverride > 0 {
+		splitSeconds = r.splitSecondsOverride
+	}
 	var (
 		tempPath       string
 		finalPath      string
 		outputPath     string
 		segTemplate    string
+		segListPath    string
 		reservedPath   string
 		titleShortened bool
 		err            error
@@ -489,6 +561,16 @@ func (r *Recorder) recordAttempt(
 			return continuity.Result{}, err
 		}
 		reservedPath = filepath.Join(r.opts.OutputDir, segmentFilename(segTemplate, 1))
+		if r.uploader != nil {
+			tf, terr := os.CreateTemp("", "chzzk-seglist-*.csv")
+			if terr == nil {
+				segListPath = tf.Name()
+				_ = tf.Close()
+				defer func() { _ = os.Remove(segListPath) }()
+			} else {
+				r.logf("warn", "could not create segment list temp file (will enqueue on attempt end): %v", terr)
+			}
+		}
 	} else {
 		tempPath, finalPath, titleShortened, err = ReserveRecordingPaths(r.opts.OutputDir, baseName, r.opts.Format)
 		if err != nil {
@@ -506,7 +588,7 @@ func (r *Recorder) recordAttempt(
 		}
 	}()
 
-	args := BuildFFmpegArgs(r.opts.Format, outputPath, splitSeconds)
+	args := buildFFmpegArgs(r.opts.Format, outputPath, splitSeconds, segListPath)
 	cmd := exec.Command(r.opts.FFmpegPath, args...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -540,6 +622,95 @@ func (r *Recorder) recordAttempt(
 	}
 	r.progMu.Unlock()
 
+	segSizes := newSegmentSizeTracker()
+	var (
+		enqueuedMu  sync.Mutex
+		enqueued    = make(map[string]struct{})
+		savedCount  int
+		segWatchWG  sync.WaitGroup
+		segWatchCtx context.Context
+		segWatchEnd context.CancelFunc
+	)
+	processCompletedSegment := func(path string) {
+		clean := filepath.Clean(path)
+		enqueuedMu.Lock()
+		if _, done := enqueued[clean]; done {
+			enqueuedMu.Unlock()
+			return
+		}
+		st, serr := os.Stat(clean)
+		if serr != nil {
+			enqueuedMu.Unlock()
+			return
+		}
+		if st.Size() == 0 {
+			_ = os.Remove(clean)
+			enqueuedMu.Unlock()
+			return
+		}
+		enqueued[clean] = struct{}{}
+		savedCount++
+		enqueuedMu.Unlock()
+
+		segSizes.Record(clean, st.Size())
+		var sidecarPath string
+		if titleShortened && detail.LiveTitle != "" {
+			sp, serr := SaveOriginalTitlePath(clean, detail.LiveTitle)
+			if serr != nil {
+				r.logf("warn", "failed to save title sidecar: %v", serr)
+			} else {
+				sidecarPath = sp
+			}
+		}
+		r.logf("info", "saved segment: %s", clean)
+		if r.uploader != nil {
+			r.uploader.Enqueue(rclone.Task{
+				LocalPath:    clean,
+				RemoteFolder: remoteFolder,
+				RemoteName:   filepath.Base(clean),
+				LiveID:       detail.LiveID,
+				Rendition:    sel.Rendition,
+				Bytes:        st.Size(),
+			})
+			if sidecarPath != "" {
+				var scSize int64
+				if scst, scerr := os.Stat(sidecarPath); scerr == nil {
+					scSize = scst.Size()
+				}
+				if scSize > 0 {
+					r.uploader.Enqueue(rclone.Task{
+						LocalPath:    sidecarPath,
+						RemoteFolder: remoteFolder,
+						RemoteName:   filepath.Base(sidecarPath),
+						LiveID:       detail.LiveID,
+						Rendition:    sel.Rendition,
+						Bytes:        scSize,
+					})
+				}
+			}
+		}
+	}
+
+	if segListPath != "" && r.uploader != nil {
+		segWatchCtx, segWatchEnd = context.WithCancel(context.Background())
+		segWatchWG.Add(1)
+		go func() {
+			defer segWatchWG.Done()
+			ticker := time.NewTicker(500 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-segWatchCtx.Done():
+					return
+				case <-ticker.C:
+					for _, f := range readSegmentListFiles(segListPath, r.opts.OutputDir) {
+						processCompletedSegment(f)
+					}
+				}
+			}
+		}()
+	}
+
 	var (
 		stderrWG   sync.WaitGroup
 		ffDiagMu   sync.Mutex
@@ -556,7 +727,7 @@ func (r *Recorder) recordAttempt(
 	stderrWG.Add(1)
 	go func() {
 		defer stderrWG.Done()
-		r.readFFmpegProgress(stderr, tempPath, r.opts.OutputDir, segTemplate, recordFFDiag)
+		r.readFFmpegProgress(stderr, tempPath, r.opts.OutputDir, segTemplate, segSizes, recordFFDiag)
 	}()
 
 	paths := make([]continuity.SourcePath, len(detail.SourcePaths))
@@ -644,36 +815,39 @@ func (r *Recorder) recordAttempt(
 		ffErr = <-waitCh
 	}
 	stderrWG.Wait()
+	if segWatchEnd != nil {
+		segWatchEnd()
+		segWatchWG.Wait()
+	}
 
 	if !r.opts.Quiet {
 		fmt.Fprintln(r.out)
 	}
 
 	if splitSeconds > 0 && segTemplate != "" {
-		files := listSegmentFiles(r.opts.OutputDir, segTemplate)
-		var saved []string
-		for _, f := range files {
-			st, serr := os.Stat(f)
-			if serr != nil {
-				continue
+		if segListPath != "" {
+			for _, f := range readSegmentListFiles(segListPath, r.opts.OutputDir) {
+				processCompletedSegment(f)
 			}
-			if st.Size() == 0 {
-				_ = os.Remove(f)
-				continue
-			}
-			saved = append(saved, f)
 		}
-		if len(saved) == 0 {
-			r.logf("warn", "no non-empty segments recorded")
-		} else {
-			for _, f := range saved {
-				if titleShortened && detail.LiveTitle != "" {
-					if serr := SaveOriginalTitle(f, detail.LiveTitle); serr != nil {
-						r.logf("warn", "failed to save title sidecar: %v", serr)
-					}
-				}
-				r.logf("info", "saved segment: %s", f)
+		for _, f := range listSegmentFiles(r.opts.OutputDir, segTemplate) {
+			processCompletedSegment(f)
+		}
+		enqueuedMu.Lock()
+		totalSaved := savedCount
+		enqueuedMu.Unlock()
+		if ffErr != nil {
+			ffDiagMu.Lock()
+			diag := strings.Join(ffDiagLine, " | ")
+			ffDiagMu.Unlock()
+			if diag != "" {
+				r.logf("warn", "ffmpeg exited with error (%v: %s)", ffErr, diag)
+			} else {
+				r.logf("warn", "ffmpeg exited with error (%v)", ffErr)
 			}
+		}
+		if totalSaved == 0 {
+			r.logf("warn", "no non-empty segments recorded")
 		}
 	} else if tempPath != "" {
 		st, serr := os.Stat(tempPath)
@@ -717,6 +891,10 @@ func (r *Recorder) recordAttempt(
 
 // BuildFFmpegArgs constructs the FFmpeg command line matching Chzzk-Rekoda's container options.
 func BuildFFmpegArgs(format, outputPath string, splitSeconds int) []string {
+	return buildFFmpegArgs(format, outputPath, splitSeconds, "")
+}
+
+func buildFFmpegArgs(format, outputPath string, splitSeconds int, segListPath string) []string {
 	args := []string{
 		"-hide_banner",
 		"-nostats",
@@ -764,6 +942,12 @@ func BuildFFmpegArgs(format, outputPath string, splitSeconds int) []string {
 		if format == "ts" {
 			args = append(args, "-segment_format_options", "mpegts_flags=resend_headers:mpegts_copyts=0")
 		}
+		if segListPath != "" {
+			args = append(args,
+				"-segment_list", segListPath,
+				"-segment_list_type", "csv",
+			)
+		}
 		args = append(args, EscapeFFmpegSegmentPath(outputPath))
 		return args
 	}
@@ -788,7 +972,73 @@ func BuildFFmpegArgs(format, outputPath string, splitSeconds int) []string {
 	return args
 }
 
-func (r *Recorder) readFFmpegProgress(rd io.Reader, tempPath, outDir, segTemplate string, onDiag func(string)) {
+type segmentSizeTracker struct {
+	mu    sync.Mutex
+	sizes map[string]int64
+	total int64
+}
+
+func newSegmentSizeTracker() *segmentSizeTracker {
+	return &segmentSizeTracker{sizes: make(map[string]int64)}
+}
+
+func (s *segmentSizeTracker) Record(path string, size int64) {
+	if s == nil || size <= 0 {
+		return
+	}
+	clean := filepath.Clean(path)
+	s.mu.Lock()
+	if prev := s.sizes[clean]; size > prev {
+		s.sizes[clean] = size
+		s.total += size - prev
+	}
+	s.mu.Unlock()
+}
+
+func (s *segmentSizeTracker) Total() int64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.total
+}
+
+func readSegmentListFiles(listPath, outDir string) []string {
+	data, err := os.ReadFile(listPath)
+	if err != nil || len(data) == 0 {
+		return nil
+	}
+	// Only parse newline-terminated records so partially written trailing lines are skipped.
+	lastNL := strings.LastIndexByte(string(data), '\n')
+	if lastNL < 0 {
+		return nil
+	}
+	r := csv.NewReader(strings.NewReader(string(data[:lastNL+1])))
+	r.FieldsPerRecord = -1
+	rows, err := r.ReadAll()
+	if err != nil {
+		return nil
+	}
+	paths := make([]string, 0, len(rows))
+	for _, row := range rows {
+		if len(row) == 0 {
+			continue
+		}
+		name := strings.TrimSpace(row[0])
+		if name == "" {
+			continue
+		}
+		if filepath.IsAbs(name) {
+			paths = append(paths, filepath.Clean(name))
+		} else {
+			paths = append(paths, filepath.Clean(filepath.Join(outDir, name)))
+		}
+	}
+	return paths
+}
+
+func (r *Recorder) readFFmpegProgress(rd io.Reader, tempPath, outDir, segTemplate string, segSizes *segmentSizeTracker, onDiag func(string)) {
 	scanner := bufio.NewScanner(rd)
 	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
 	kv := make(map[string]string)
@@ -822,9 +1072,10 @@ func (r *Recorder) readFFmpegProgress(rd io.Reader, tempPath, outDir, segTemplat
 		if segTemplate != "" {
 			for _, f := range listSegmentFiles(outDir, segTemplate) {
 				if st, err := os.Stat(f); err == nil {
-					totalSize += st.Size()
+					segSizes.Record(f, st.Size())
 				}
 			}
+			totalSize = segSizes.Total()
 		} else if n, err := strconv.ParseInt(kv["total_size"], 10, 64); err == nil && n >= 0 {
 			totalSize = n
 		} else if tempPath != "" {
