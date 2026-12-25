@@ -47,6 +47,25 @@ func genSyntheticTS(t *testing.T, ffmpeg, outPath string, size string, durSec st
 	}
 }
 
+func genSyntheticMKV(t *testing.T, ffmpeg, outPath, size, durSec, tsOffset string) {
+	t.Helper()
+	args := []string{
+		"-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "testsrc2=size=" + size + ":rate=30:duration=" + durSec,
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=" + durSec,
+		"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "30", "-bf", "2",
+		"-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "64k",
+	}
+	if tsOffset != "" {
+		args = append(args, "-output_ts_offset", tsOffset)
+	}
+	args = append(args, outPath)
+	cmd := exec.Command(ffmpeg, args...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg generate %s failed: %v\n%s", outPath, err, string(out))
+	}
+}
+
 func TestNaturalLess(t *testing.T) {
 	if !naturalLess("part_2.ts", "part_10.ts") {
 		t.Fatal("expected part_2.ts < part_10.ts")
@@ -341,5 +360,140 @@ func TestMergeMissingFFprobeBlocksDeleteSource(t *testing.T) {
 		if _, serr := os.Stat(kept); serr != nil {
 			t.Fatalf("expected source kept when ffprobe missing: %s err=%v", kept, serr)
 		}
+	}
+}
+
+func TestMergeShiftedMKVConcatHasNoGap(t *testing.T) {
+	ffmpeg, ffprobe := requireMediaTools(t)
+	dir := t.TempDir()
+
+	// Verify Probe leaves non-Matroska duration untouched when start_time > 0.
+	tsOff := filepath.Join(dir, "offset.ts")
+	genSyntheticTS(t, ffmpeg, tsOff, "320x180", "2", "30")
+	tsInfo, err := Probe(context.Background(), ffprobe, tsOff)
+	if err != nil {
+		t.Fatalf("probe offset ts failed: %v", err)
+	}
+	if tsInfo.Duration < 1.5 || tsInfo.Duration > 3.0 {
+		t.Fatalf("expected TS duration ~2s untouched, got start=%.3f dur=%.3f", tsInfo.StartTime, tsInfo.Duration)
+	}
+
+	seg1 := filepath.Join(dir, "[2026-12-25 20_00_00] ch mkv_001.mkv")
+	seg2 := filepath.Join(dir, "[2026-12-25 20_00_00] ch mkv_002.mkv")
+	seg3 := filepath.Join(dir, "[2026-12-25 20_00_00] ch mkv_003.mkv")
+	genSyntheticMKV(t, ffmpeg, seg1, "320x180", "2", "30")
+	genSyntheticMKV(t, ffmpeg, seg2, "320x180", "2", "")
+	genSyntheticMKV(t, ffmpeg, seg3, "320x180", "2", "35")
+
+	info1, err := Probe(context.Background(), ffprobe, seg1)
+	if err != nil {
+		t.Fatalf("probe seg1 failed: %v", err)
+	}
+	if info1.StartTime < 29.0 || info1.Duration < 1.5 || info1.Duration > 3.0 {
+		t.Fatalf("expected adjusted Matroska duration ~2s for start_time ~30s, got start=%.3f dur=%.3f", info1.StartTime, info1.Duration)
+	}
+
+	// Single shifted MKV normalization passes verification against true duration.
+	singleOut, err := Run(context.Background(), Group{
+		BaseName: "[2026-12-25 20_00_00] ch mkv_single",
+		Files:    []string{seg1},
+	}, Options{
+		FFmpegPath:  ffmpeg,
+		FFprobePath: ffprobe,
+	})
+	if err != nil {
+		t.Fatalf("Run single shifted MKV failed: %v", err)
+	}
+	if len(singleOut) != 1 || math.Abs(singleOut[0].Duration-2.0) > 1.0 {
+		t.Fatalf("unexpected single shifted MKV output: %+v", singleOut)
+	}
+
+	// Multi-file MKV concat with shifted start times must not insert 30s/35s gaps or drop packets.
+	countPackets := func(p string) (int, int) {
+		out, cerr := exec.Command(ffprobe, "-v", "error", "-count_packets", "-show_entries", "stream=codec_type,nb_read_packets", "-of", "csv=p=0", p).Output()
+		if cerr != nil {
+			t.Fatalf("count_packets failed for %s: %v", p, cerr)
+		}
+		var v, a int
+		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			parts := strings.Split(strings.TrimSpace(line), ",")
+			if len(parts) != 2 {
+				continue
+			}
+			var n int
+			for _, ch := range parts[1] {
+				n = n*10 + int(ch-'0')
+			}
+			if parts[0] == "video" {
+				v = n
+			} else if parts[0] == "audio" {
+				a = n
+			}
+		}
+		return v, a
+	}
+	v1, a1 := countPackets(seg1)
+	v2, a2 := countPackets(seg2)
+	v3, a3 := countPackets(seg3)
+
+	outs, err := Run(context.Background(), Group{
+		BaseName: "[2026-12-25 20_00_00] ch mkv",
+		Files:    []string{seg1, seg2, seg3},
+	}, Options{
+		FFmpegPath:   ffmpeg,
+		FFprobePath:  ffprobe,
+		DeleteSource: true,
+	})
+	if err != nil {
+		t.Fatalf("Run shifted MKV merge failed: %v", err)
+	}
+	if len(outs) != 1 || outs[0].DeletedSrc != 3 {
+		t.Fatalf("expected 1 merged MKV with 3 deleted sources, got %+v", outs)
+	}
+	if math.Abs(outs[0].Duration-6.0) > 1.0 {
+		t.Fatalf("expected merged MKV duration ~6s without gaps, got %.3fs", outs[0].Duration)
+	}
+	vo, ao := countPackets(outs[0].Path)
+	if vo != v1+v2+v3 || ao != a1+a2+a3 {
+		t.Fatalf("packet count mismatch: got v=%d a=%d, want v=%d a=%d", vo, ao, v1+v2+v3, a1+a2+a3)
+	}
+
+	// Verify there is no large video PTS jump across concat boundaries.
+	ptsOut, err := exec.Command(ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time", "-of", "csv=p=0", outs[0].Path).Output()
+	if err != nil {
+		t.Fatalf("ffprobe pts_time failed: %v", err)
+	}
+	var prevPTS float64
+	hasPrev := false
+	for _, line := range strings.Split(strings.TrimSpace(string(ptsOut)), "\n") {
+		pts, ok := parseTimestampSec(line)
+		if !ok {
+			continue
+		}
+		if hasPrev && math.Abs(pts-prevPTS) > 0.5 {
+			t.Fatalf("unexpected video PTS jump in merged MKV: %.3fs -> %.3fs", prevPTS, pts)
+		}
+		prevPTS = pts
+		hasPrev = true
+	}
+
+	// Also ensure shifted MKV -> MP4 concat has no gap.
+	mp4Seg1 := filepath.Join(dir, "mp4_001.mkv")
+	mp4Seg2 := filepath.Join(dir, "mp4_002.mkv")
+	genSyntheticMKV(t, ffmpeg, mp4Seg1, "320x180", "2", "30")
+	genSyntheticMKV(t, ffmpeg, mp4Seg2, "320x180", "2", "35")
+	mp4Outs, err := Run(context.Background(), Group{
+		BaseName: "[2026-12-25 20_00_00] ch mkv2mp4",
+		Files:    []string{mp4Seg1, mp4Seg2},
+	}, Options{
+		FFmpegPath:  ffmpeg,
+		FFprobePath: ffprobe,
+		Format:      "mp4",
+	})
+	if err != nil {
+		t.Fatalf("Run shifted MKV->MP4 merge failed: %v", err)
+	}
+	if len(mp4Outs) != 1 || math.Abs(mp4Outs[0].Duration-4.0) > 1.0 {
+		t.Fatalf("expected shifted MKV->MP4 duration ~4s without gap, got %+v", mp4Outs)
 	}
 }

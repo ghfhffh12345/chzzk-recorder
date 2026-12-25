@@ -57,16 +57,19 @@ type StreamSpec struct {
 	SampleRate    string `json:"sample_rate"`
 	Channels      int    `json:"channels"`
 	ChannelLayout string `json:"channel_layout"`
+	StartTime     string `json:"start_time"`
 	Duration      string `json:"duration"`
 }
 
 // MediaInfo holds container and stream metadata returned by ffprobe.
 type MediaInfo struct {
-	FormatName string
-	Duration   float64
-	Streams    []StreamSpec
-	Video      []StreamSpec
-	Audio      []StreamSpec
+	FormatName     string
+	StartTime      float64
+	Duration       float64
+	Streams        []StreamSpec
+	Video          []StreamSpec
+	Audio          []StreamSpec
+	concatDuration float64
 }
 
 // FindFFmpeg locates bundled ffmpeg (Windows) or ffmpeg on PATH.
@@ -144,6 +147,7 @@ func Probe(ctx context.Context, ffprobePath, mediaPath string) (*MediaInfo, erro
 	var raw struct {
 		Format struct {
 			FormatName string `json:"format_name"`
+			StartTime  string `json:"start_time"`
 			Duration   string `json:"duration"`
 		} `json:"format"`
 		Streams []StreamSpec `json:"streams"`
@@ -151,11 +155,17 @@ func Probe(ctx context.Context, ffprobePath, mediaPath string) (*MediaInfo, erro
 	if err := json.Unmarshal(stdout.Bytes(), &raw); err != nil {
 		return nil, fmt.Errorf("parse ffprobe output for %s: %w", filepath.Base(mediaPath), err)
 	}
+	startTime, hasStartTime := parseTimestampSec(raw.Format.StartTime)
 	info := &MediaInfo{
 		FormatName: raw.Format.FormatName,
+		StartTime:  startTime,
 		Duration:   parseDurationSec(raw.Format.Duration),
 		Streams:    raw.Streams,
 	}
+	var (
+		hasStreamStart bool
+		minStreamStart float64
+	)
 	for _, s := range raw.Streams {
 		switch s.CodecType {
 		case "video":
@@ -168,6 +178,22 @@ func Probe(ctx context.Context, ffprobePath, mediaPath string) (*MediaInfo, erro
 				info.Duration = sd
 			}
 		}
+		if ss, ok := parseTimestampSec(s.StartTime); ok {
+			if !hasStreamStart || ss < minStreamStart {
+				minStreamStart = ss
+				hasStreamStart = true
+			}
+		}
+	}
+	if !hasStartTime && hasStreamStart {
+		info.StartTime = minStreamStart
+	}
+	// Matroska/WebM headers store Duration relative to timestamp 0 rather than start_time,
+	// so ffprobe reports end_time when start_time > 0. Subtract start_time so concat demuxing
+	// does not insert empty gaps and duration verification reflects true media length.
+	if isMatroskaFormat(info.FormatName) && info.StartTime > 0 && info.Duration > info.StartTime {
+		info.Duration -= info.StartTime
+		info.concatDuration = info.Duration
 	}
 	return info, nil
 }
@@ -531,8 +557,11 @@ func Run(ctx context.Context, group Group, opts Options) ([]OutputFile, error) {
 			}
 			concatListPath = lf.Name()
 			var b strings.Builder
-			for _, p := range runPaths {
-				fmt.Fprintf(&b, "file '%s'\n", escapeConcatPath(p))
+			for _, it := range run.items {
+				fmt.Fprintf(&b, "file '%s'\n", escapeConcatPath(it.path))
+				if it.info != nil && it.info.concatDuration > 0 {
+					fmt.Fprintf(&b, "duration %.6f\n", it.info.concatDuration)
+				}
 			}
 			_, werr := lf.WriteString(b.String())
 			cerr := lf.Close()
@@ -948,6 +977,23 @@ func containerFailReason(targetFmt string) string {
 		return "mp4_incompatible"
 	}
 	return targetFmt + "_incompatible"
+}
+
+func isMatroskaFormat(formatName string) bool {
+	lower := strings.ToLower(formatName)
+	return strings.Contains(lower, "matroska") || strings.Contains(lower, "webm")
+}
+
+func parseTimestampSec(raw string) (float64, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.EqualFold(raw, "N/A") {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	return v, true
 }
 
 func parseDurationSec(raw string) float64 {
