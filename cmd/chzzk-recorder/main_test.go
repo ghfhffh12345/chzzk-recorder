@@ -211,16 +211,83 @@ func TestRemovedFlagsAndValidationErrors(t *testing.T) {
 	if _, _, code, err := resolveOptions([]string{"--poll-interval", "0s", testChannelID}, nil, &stderr); err == nil || code != 1 {
 		t.Fatalf("expected exit 1 for 0s --poll-interval, got code=%d err=%v", code, err)
 	}
-	// Cross-field check: rclone.dest from config requires split >= 1m.
+	// Cross-field check: rclone.dest from config is now allowed with split=0.
 	if err := os.WriteFile("config.json", []byte(`{"rclone":{"dest":"gdrive:vods"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, code, err := resolveOptions([]string{testChannelID}, nil, &stderr); err == nil || code != 1 || !strings.Contains(err.Error(), "--split >= 1m") {
-		t.Fatalf("expected split >= 1m error, got code=%d err=%v", code, err)
+	opts, _, code, err := resolveOptions([]string{testChannelID}, nil, &stderr)
+	if err != nil || code != 0 || opts.SplitMinutes != 0 || opts.RcloneDest != "gdrive:vods" {
+		t.Fatalf("expected rclone.dest with split=0 to succeed, got opts=%+v code=%d err=%v", opts, code, err)
 	}
-	// Overriding split on CLI satisfies config's rclone.dest.
-	opts, _, code, err := resolveOptions([]string{"--split", "10m", testChannelID}, nil, &stderr)
+	// Overriding split on CLI still works with config's rclone.dest.
+	opts, _, code, err = resolveOptions([]string{"--split", "10m", testChannelID}, nil, &stderr)
 	if err != nil || code != 0 || opts.SplitMinutes != 10 {
-		t.Fatalf("expected CLI --split 10m to satisfy rclone.dest, got opts=%+v code=%d err=%v", opts, code, err)
+		t.Fatalf("expected CLI --split 10m to succeed, got opts=%+v code=%d err=%v", opts, code, err)
+	}
+	// Cross-field check: --delete-source requires --merge.
+	if _, _, code, err := resolveOptions([]string{"--delete-source", testChannelID}, nil, &stderr); err == nil || code != 1 || !strings.Contains(err.Error(), "--delete-source requires --merge") {
+		t.Fatalf("expected --delete-source requires --merge error, got code=%d err=%v", code, err)
+	}
+	// Invalid --merge-format is rejected.
+	if _, _, code, err := resolveOptions([]string{"--merge", "--merge-format", "avi", testChannelID}, nil, &stderr); err == nil || code != 1 {
+		t.Fatalf("expected error for invalid --merge-format, got code=%d err=%v", code, err)
+	}
+}
+
+func TestMergeConfigAndSubcommandOptions(t *testing.T) {
+	dir := chdirTemp(t)
+	sub := filepath.Join(dir, "cfg")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(sub, "c.json")
+	raw := `{
+		"output": "rec_out",
+		"ffmpeg": "bin/ffmpeg.exe",
+		"continuity_report": "logs/m.jsonl",
+		"merge": {
+			"enabled": true,
+			"format": "mp4",
+			"delete_source": true,
+			"ffprobe": "bin/ffprobe.exe"
+		}
+	}`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	opts, loaded, code, err := resolveOptions([]string{"--config", cfgPath, testChannelID}, nil, &stderr)
+	if err != nil || code != 0 || loaded != cfgPath {
+		t.Fatalf("record resolveOptions failed: code=%d loaded=%q err=%v", code, loaded, err)
+	}
+	if !opts.MergeEnabled || opts.MergeFormat != "mp4" || !opts.MergeDeleteSource || opts.FFprobePath != filepath.Join(sub, "bin/ffprobe.exe") {
+		t.Fatalf("unexpected merge record opts: %+v", opts)
+	}
+
+	// CLI overrides config merge settings cleanly.
+	opts, _, code, err = resolveOptions([]string{"--config", cfgPath, "--merge=false", "--delete-source=false", "--merge-format", "", testChannelID}, nil, &stderr)
+	if err != nil || code != 0 || opts.MergeEnabled || opts.MergeDeleteSource || opts.MergeFormat != "" {
+		t.Fatalf("unexpected overridden merge opts: %+v code=%d err=%v", opts, code, err)
+	}
+
+	// Merge subcommand inherits merge settings (but not recording output dir).
+	mopts, loaded, code, err := resolveMergeOptions([]string{"--config", cfgPath, "sample.ts"}, &stderr)
+	if err != nil || code != 0 || loaded != cfgPath {
+		t.Fatalf("resolveMergeOptions failed: code=%d err=%v", code, err)
+	}
+	if mopts.OutputDir != "" || mopts.Format != "mp4" || !mopts.DeleteSource || mopts.FFprobePath != filepath.Join(sub, "bin/ffprobe.exe") {
+		t.Fatalf("unexpected merge subcommand opts: %+v", mopts)
+	}
+	// Invalid --sort rejected.
+	if _, _, code, err := resolveMergeOptions([]string{"--config=", "--sort", "random", "sample.ts"}, &stderr); err == nil || code != 1 {
+		t.Fatalf("expected invalid --sort error, got code=%d err=%v", code, err)
+	}
+	// Subcommand CLI flags override config.
+	mopts, _, code, err = resolveMergeOptions([]string{"--config", cfgPath, "-o", "out", "-f", "mkv", "--delete-source=false", "--include-part", "--sort", "natural", "a.ts", "b.ts"}, &stderr)
+	if err != nil || code != 0 {
+		t.Fatalf("merge subcommand CLI override failed: code=%d err=%v", code, err)
+	}
+	if mopts.OutputDir != "out" || mopts.Format != "mkv" || mopts.DeleteSource || !mopts.IncludePart || mopts.Sort != "natural" || len(mopts.Targets) != 2 {
+		t.Fatalf("unexpected overridden merge subcommand opts: %+v", mopts)
 	}
 }

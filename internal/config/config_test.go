@@ -40,6 +40,12 @@ func TestLoadFullConfigAndUnknownKeys(t *testing.T) {
 			"args": ["--bwlimit", "10M"],
 			"concurrency": 3,
 			"timeout": "0s"
+		},
+		"merge": {
+			"enabled": true,
+			"format": "mp4",
+			"delete_source": true,
+			"ffprobe": "bin/ffprobe.exe"
 		}
 	}`
 	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
@@ -68,6 +74,9 @@ func TestLoadFullConfigAndUnknownKeys(t *testing.T) {
 	wantArgs := []string{"--bwlimit", "10M"}
 	if !reflect.DeepEqual(cfg.Rclone.Args.List, wantArgs) {
 		t.Fatalf("rclone.args=%v want %v", cfg.Rclone.Args.List, wantArgs)
+	}
+	if cfg.Merge == nil || !*cfg.Merge.Enabled || *cfg.Merge.Format != "mp4" || !*cfg.Merge.DeleteSource || *cfg.Merge.FFprobe != "bin/ffprobe.exe" {
+		t.Fatalf("unexpected merge config: %+v", cfg.Merge)
 	}
 }
 
@@ -120,6 +129,7 @@ func TestLoadErrorsDoNotLeakSecrets(t *testing.T) {
 		{"threads_range", `{"threads":11}`, "between 1 and 10"},
 		{"concurrency_zero", `{"rclone":{"concurrency":0}}`, "at least 1"},
 		{"timeout_negative", `{"rclone":{"timeout":"-1m"}}`, "must not be negative"},
+		{"bad_merge_format", `{"merge":{"format":"avi"}}`, "unsupported merge format"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

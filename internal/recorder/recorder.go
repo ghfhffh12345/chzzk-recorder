@@ -21,6 +21,7 @@ import (
 	"chzzk-recorder/internal/chzzk"
 	"chzzk-recorder/internal/continuity"
 	"chzzk-recorder/internal/hls"
+	"chzzk-recorder/internal/merge"
 	"chzzk-recorder/internal/rclone"
 	"chzzk-recorder/internal/report"
 )
@@ -67,6 +68,11 @@ type Options struct {
 	RcloneTimeout     time.Duration // 0 means unlimited wait during Drain; negative uses rclone.DefaultDrainTimeout.
 	RcloneRunner      rclone.Runner
 	RcloneSkipProbe   bool
+
+	MergeEnabled      bool
+	MergeFormat       string // "" (keep input), "ts", "mkv", "mp4", "webm"
+	MergeDeleteSource bool
+	FFprobePath       string
 }
 
 // Progress holds live FFmpeg recording metrics.
@@ -131,6 +137,23 @@ func New(opts Options) (*Recorder, error) {
 	if opts.Out == nil {
 		opts.Out = os.Stderr
 	}
+	if opts.MergeDeleteSource && !opts.MergeEnabled {
+		return nil, errors.New("--delete-source requires --merge")
+	}
+	if opts.MergeFormat != "" {
+		mf := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(opts.MergeFormat), "."))
+		if mf != "ts" && mf != "mkv" && mf != "mp4" && mf != "webm" {
+			return nil, fmt.Errorf("unsupported merge format %q (supported: ts, mkv, mp4, webm)", mf)
+		}
+		opts.MergeFormat = mf
+	}
+	if opts.MergeEnabled && strings.TrimSpace(opts.FFprobePath) != "" {
+		p, _, err := merge.FindFFprobe(opts.FFprobePath)
+		if err != nil {
+			return nil, err
+		}
+		opts.FFprobePath = p
+	}
 	if opts.FFmpegPath == "" {
 		p, err := FindFFmpeg()
 		if err != nil {
@@ -162,10 +185,6 @@ func New(opts Options) (*Recorder, error) {
 	}
 
 	if dest := strings.TrimSpace(opts.RcloneDest); dest != "" {
-		if opts.SplitMinutes <= 0 {
-			_ = rep.Close()
-			return nil, errors.New("--rclone-dest requires --split >= 1m")
-		}
 		up, uerr := rclone.New(rclone.Config{
 			Dest:          dest,
 			RclonePath:    opts.RclonePath,
@@ -242,8 +261,110 @@ func (r *Recorder) logf(level, format string, args ...any) {
 	r.logMu.Unlock()
 }
 
+type liveBatch struct {
+	liveID       int64
+	channelName  string
+	liveTitle    string
+	rendition    string
+	remoteFolder string
+	files        []string
+	seen         map[string]struct{}
+}
+
+func (b *liveBatch) addFiles(paths []string) {
+	if b == nil || len(paths) == 0 {
+		return
+	}
+	if b.seen == nil {
+		b.seen = make(map[string]struct{})
+	}
+	for _, p := range paths {
+		clean := filepath.Clean(p)
+		if clean == "" || clean == "." {
+			continue
+		}
+		if _, dup := b.seen[clean]; dup {
+			continue
+		}
+		b.seen[clean] = struct{}{}
+		b.files = append(b.files, clean)
+	}
+}
+
+func (r *Recorder) finalizeBatch(ctx context.Context, b *liveBatch) {
+	if b == nil || !r.opts.MergeEnabled || len(b.files) == 0 {
+		return
+	}
+	outputs, err := merge.Run(ctx, merge.Group{
+		Files:     b.files,
+		LiveID:    b.liveID,
+		Rendition: b.rendition,
+		Title:     b.liveTitle,
+	}, merge.Options{
+		FFmpegPath:   r.opts.FFmpegPath,
+		FFprobePath:  r.opts.FFprobePath,
+		OutputDir:    r.opts.OutputDir,
+		Format:       r.opts.MergeFormat,
+		DeleteSource: r.opts.MergeDeleteSource,
+		OnEvent: func(ev report.Event) {
+			ev.ChannelID = r.opts.ChannelID
+			r.reporter.Write(ev)
+		},
+		OnLog: func(level, msg string) {
+			r.logf(level, "%s", msg)
+		},
+	})
+	if err != nil {
+		r.logf("warn", "post-recording merge finished with error: %v", err)
+	}
+	if r.uploader != nil {
+		for _, out := range outputs {
+			r.enqueueUploadedFile(out.Path, out.SidecarPath, b.remoteFolder, b.liveID, b.rendition, out.Bytes)
+		}
+	}
+}
+
+func (r *Recorder) enqueueUploadedFile(localPath, sidecarPath, remoteFolder string, liveID int64, rendition string, size int64) {
+	if r.uploader == nil {
+		return
+	}
+	r.uploader.Enqueue(rclone.Task{
+		LocalPath:    localPath,
+		RemoteFolder: remoteFolder,
+		RemoteName:   filepath.Base(localPath),
+		LiveID:       liveID,
+		Rendition:    rendition,
+		Bytes:        size,
+	})
+	if sidecarPath != "" {
+		var scSize int64
+		if scst, scerr := os.Stat(sidecarPath); scerr == nil {
+			scSize = scst.Size()
+		}
+		if scSize > 0 {
+			r.uploader.Enqueue(rclone.Task{
+				LocalPath:    sidecarPath,
+				RemoteFolder: remoteFolder,
+				RemoteName:   filepath.Base(sidecarPath),
+				LiveID:       liveID,
+				Rendition:    rendition,
+				Bytes:        scSize,
+			})
+		}
+	}
+}
+
 // Run monitors the target channel and records broadcasts until ctx is cancelled (or --once / --duration finishes).
 func (r *Recorder) Run(ctx context.Context) error {
+	return r.RunWithPostContext(ctx, context.Background())
+}
+
+// RunWithPostContext runs recording under ctx while executing post-recording merge/normalization
+// under postCtx so a first Ctrl+C stops recording and a second Ctrl+C aborts post-processing.
+func (r *Recorder) RunWithPostContext(ctx, postCtx context.Context) error {
+	if postCtx == nil {
+		postCtx = context.Background()
+	}
 	if r.opts.Duration > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, r.opts.Duration)
@@ -259,8 +380,13 @@ func (r *Recorder) Run(ctx context.Context) error {
 		bufDir        string
 		bufLiveID     int64
 		remoteFolders = make(map[int64]string)
+		activeBatch   *liveBatch
 	)
 	defer func() {
+		if activeBatch != nil {
+			r.finalizeBatch(postCtx, activeBatch)
+			activeBatch = nil
+		}
 		if bufDir != "" {
 			_ = os.RemoveAll(bufDir)
 		}
@@ -284,6 +410,10 @@ func (r *Recorder) Run(ctx context.Context) error {
 				r.logf("error", "channel %s is blocked", r.opts.ChannelID)
 				return errors.New("channel is blocked")
 			}
+			if activeBatch != nil {
+				r.finalizeBatch(postCtx, activeBatch)
+				activeBatch = nil
+			}
 			if bufDir != "" {
 				_ = os.RemoveAll(bufDir)
 				bufDir = ""
@@ -298,6 +428,10 @@ func (r *Recorder) Run(ctx context.Context) error {
 		}
 
 		if detail.LiveID > 0 && detail.LiveID == endedLiveID {
+			if activeBatch != nil {
+				r.finalizeBatch(postCtx, activeBatch)
+				activeBatch = nil
+			}
 			if bufDir != "" {
 				_ = os.RemoveAll(bufDir)
 				bufDir = ""
@@ -331,8 +465,12 @@ func (r *Recorder) Run(ctx context.Context) error {
 			continue
 		}
 
-		// Reset resume/lookback when switching to a new broadcast ID.
+		// Reset resume/lookback and finalize any previous broadcast batch when switching LiveID.
 		if detail.LiveID != currentLiveID {
+			if activeBatch != nil {
+				r.finalizeBatch(postCtx, activeBatch)
+				activeBatch = nil
+			}
 			currentLiveID = detail.LiveID
 			endedLiveID = 0
 			resume = nil
@@ -384,8 +522,21 @@ func (r *Recorder) Run(ctx context.Context) error {
 			lookback = r.opts.Lookback
 		}
 
-		res, attemptErr := r.recordAttempt(ctx, detail, sel, resume, lookback, bufDir, remoteFolder)
+		if activeBatch == nil {
+			activeBatch = &liveBatch{
+				liveID:       detail.LiveID,
+				channelName:  detail.ChannelName,
+				liveTitle:    detail.LiveTitle,
+				rendition:    sel.Rendition,
+				remoteFolder: remoteFolder,
+			}
+		} else if activeBatch.rendition == "" {
+			activeBatch.rendition = sel.Rendition
+		}
+
+		res, produced, attemptErr := r.recordAttempt(ctx, detail, sel, resume, lookback, bufDir, remoteFolder)
 		lookbackUsed = true
+		activeBatch.addFiles(produced)
 		if attemptErr != nil && ctx.Err() == nil {
 			r.logf("error", "recording attempt failed: %v", attemptErr)
 		}
@@ -398,6 +549,8 @@ func (r *Recorder) Run(ctx context.Context) error {
 			if detail.LiveID > 0 {
 				endedLiveID = detail.LiveID
 			}
+			r.finalizeBatch(postCtx, activeBatch)
+			activeBatch = nil
 			if bufDir != "" {
 				_ = os.RemoveAll(bufDir)
 				bufDir = ""
@@ -411,6 +564,8 @@ func (r *Recorder) Run(ctx context.Context) error {
 		}
 		if res.Boundary {
 			if res.Changed || res.Reason == "broadcast_changed" {
+				r.finalizeBatch(postCtx, activeBatch)
+				activeBatch = nil
 				resume = nil
 				continue
 			}
@@ -548,7 +703,7 @@ func (r *Recorder) recordAttempt(
 	lookback time.Duration,
 	bufDir string,
 	remoteFolder string,
-) (continuity.Result, error) {
+) (continuity.Result, []string, error) {
 	channelName := SanitizeFilenameComponent(detail.ChannelName, r.opts.ChannelID)
 	liveTitle := SanitizeFilenameComponent(detail.LiveTitle, "untitled")
 	startTime := time.Now()
@@ -568,15 +723,16 @@ func (r *Recorder) recordAttempt(
 		segListPath    string
 		reservedPath   string
 		titleShortened bool
+		producedFiles  []string
 		err            error
 	)
 	if splitSeconds > 0 {
 		outputPath, segTemplate, titleShortened, err = ReserveSegmentTemplate(r.opts.OutputDir, baseName, r.opts.Format)
 		if err != nil {
-			return continuity.Result{}, err
+			return continuity.Result{}, nil, err
 		}
 		reservedPath = filepath.Join(r.opts.OutputDir, segmentFilename(segTemplate, 1))
-		if r.uploader != nil {
+		if r.uploader != nil && !r.opts.MergeEnabled {
 			tf, terr := os.CreateTemp("", "chzzk-seglist-*.csv")
 			if terr == nil {
 				segListPath = tf.Name()
@@ -589,7 +745,7 @@ func (r *Recorder) recordAttempt(
 	} else {
 		tempPath, finalPath, titleShortened, err = ReserveRecordingPaths(r.opts.OutputDir, baseName, r.opts.Format)
 		if err != nil {
-			return continuity.Result{}, err
+			return continuity.Result{}, nil, err
 		}
 		outputPath = tempPath
 		reservedPath = tempPath
@@ -607,16 +763,16 @@ func (r *Recorder) recordAttempt(
 	cmd := exec.Command(r.opts.FFmpegPath, args...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return continuity.Result{}, err
+		return continuity.Result{}, nil, err
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		_ = stdin.Close()
-		return continuity.Result{}, err
+		return continuity.Result{}, nil, err
 	}
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
-		return continuity.Result{}, fmt.Errorf("start ffmpeg: %w", err)
+		return continuity.Result{}, nil, fmt.Errorf("start ffmpeg: %w", err)
 	}
 
 	r.logf("info", "recording %s [%s] (%s/%s) -> %s", detail.ChannelName, sel.Rendition, sel.CDN, sel.Mode, filepath.Base(outputPath))
@@ -665,6 +821,7 @@ func (r *Recorder) recordAttempt(
 		}
 		enqueued[clean] = struct{}{}
 		savedCount++
+		producedFiles = append(producedFiles, clean)
 		enqueuedMu.Unlock()
 
 		segSizes.Record(clean, st.Size())
@@ -678,35 +835,12 @@ func (r *Recorder) recordAttempt(
 			}
 		}
 		r.logf("info", "saved segment: %s", clean)
-		if r.uploader != nil {
-			r.uploader.Enqueue(rclone.Task{
-				LocalPath:    clean,
-				RemoteFolder: remoteFolder,
-				RemoteName:   filepath.Base(clean),
-				LiveID:       detail.LiveID,
-				Rendition:    sel.Rendition,
-				Bytes:        st.Size(),
-			})
-			if sidecarPath != "" {
-				var scSize int64
-				if scst, scerr := os.Stat(sidecarPath); scerr == nil {
-					scSize = scst.Size()
-				}
-				if scSize > 0 {
-					r.uploader.Enqueue(rclone.Task{
-						LocalPath:    sidecarPath,
-						RemoteFolder: remoteFolder,
-						RemoteName:   filepath.Base(sidecarPath),
-						LiveID:       detail.LiveID,
-						Rendition:    sel.Rendition,
-						Bytes:        scSize,
-					})
-				}
-			}
+		if r.uploader != nil && !r.opts.MergeEnabled {
+			r.enqueueUploadedFile(clean, sidecarPath, remoteFolder, detail.LiveID, sel.Rendition, st.Size())
 		}
 	}
 
-	if segListPath != "" && r.uploader != nil {
+	if segListPath != "" && r.uploader != nil && !r.opts.MergeEnabled {
 		segWatchCtx, segWatchEnd = context.WithCancel(context.Background())
 		segWatchWG.Add(1)
 		go func() {
@@ -882,6 +1016,9 @@ func (r *Recorder) recordAttempt(
 				if titleShortened && detail.LiveTitle != "" {
 					_ = SaveOriginalTitle(tempPath, detail.LiveTitle)
 				}
+				if r.opts.MergeEnabled {
+					producedFiles = append(producedFiles, filepath.Clean(tempPath))
+				}
 			} else {
 				dest, uerr := UniquePath(finalPath)
 				if uerr != nil {
@@ -891,17 +1028,24 @@ func (r *Recorder) recordAttempt(
 					r.logf("warn", "failed to rename %s -> %s: %v", tempPath, dest, rerr)
 				} else {
 					r.logf("info", "saved: %s (%s)", dest, formatBytes(st.Size()))
+					producedFiles = append(producedFiles, filepath.Clean(dest))
+					var sidecarPath string
 					if titleShortened && detail.LiveTitle != "" {
-						if serr := SaveOriginalTitle(dest, detail.LiveTitle); serr != nil {
+						if sp, serr := SaveOriginalTitlePath(dest, detail.LiveTitle); serr != nil {
 							r.logf("warn", "failed to save title sidecar: %v", serr)
+						} else {
+							sidecarPath = sp
 						}
+					}
+					if r.uploader != nil && !r.opts.MergeEnabled {
+						r.enqueueUploadedFile(dest, sidecarPath, remoteFolder, detail.LiveID, sel.Rendition, st.Size())
 					}
 				}
 			}
 		}
 	}
 
-	return res, ffErr
+	return res, producedFiles, ffErr
 }
 
 // BuildFFmpegArgs constructs the FFmpeg command line matching Chzzk-Rekoda's container options.

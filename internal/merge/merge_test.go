@@ -1,0 +1,345 @@
+package merge
+
+import (
+	"context"
+	"encoding/json"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"chzzk-recorder/internal/report"
+)
+
+func requireMediaTools(t *testing.T) (ffmpeg, ffprobe string) {
+	t.Helper()
+	var err error
+	ffmpeg, err = exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not available")
+	}
+	ffprobe, err = exec.LookPath("ffprobe")
+	if err != nil {
+		t.Skip("ffprobe not available")
+	}
+	return ffmpeg, ffprobe
+}
+
+func genSyntheticTS(t *testing.T, ffmpeg, outPath string, size string, durSec string, tsOffset string) {
+	t.Helper()
+	args := []string{
+		"-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "testsrc2=size=" + size + ":rate=30:duration=" + durSec,
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=" + durSec,
+		"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "30", "-keyint_min", "30", "-sc_threshold", "0",
+		"-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "64k",
+		"-f", "mpegts",
+	}
+	if tsOffset != "" {
+		args = append(args, "-output_ts_offset", tsOffset)
+	}
+	args = append(args, outPath)
+	cmd := exec.Command(ffmpeg, args...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg generate %s failed: %v\n%s", outPath, err, string(out))
+	}
+}
+
+func TestNaturalLess(t *testing.T) {
+	if !naturalLess("part_2.ts", "part_10.ts") {
+		t.Fatal("expected part_2.ts < part_10.ts")
+	}
+	if !naturalLess("seg_001.ts", "seg_002.ts") {
+		t.Fatal("expected seg_001.ts < seg_002.ts")
+	}
+	if naturalLess("part_10.ts", "part_2.ts") {
+		t.Fatal("expected part_10.ts > part_2.ts")
+	}
+}
+
+func TestDiscoverGroupsDirectoryAndExplicit(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite := func(name, content string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	mustWrite("[2026-12-25 20_00_00] 채널 테스트_010.ts", "x")
+	mustWrite("[2026-12-25 20_00_00] 채널 테스트_002.ts", "x")
+	mustWrite("[2026-12-25 20_00_00] 채널 테스트_001.ts", "x")
+	mustWrite("[2026-12-25 21_00_00] 채널 테스트.ts", "x")
+	mustWrite("[2026-12-25 22_00_00] 채널 테스트.ts.part", "x")
+	mustWrite("empty.ts", "")
+	mustWrite("notes.txt", "hello")
+
+	groups, err := DiscoverGroups([]string{dir}, DiscoverOptions{IncludePart: false}, nil)
+	if err != nil {
+		t.Fatalf("DiscoverGroups dir failed: %v", err)
+	}
+	if len(groups) != 2 {
+		t.Fatalf("expected 2 groups (part excluded), got %d: %+v", len(groups), groups)
+	}
+	if groups[0].BaseName != "[2026-12-25 20_00_00] 채널 테스트" || len(groups[0].Files) != 3 {
+		t.Fatalf("unexpected group 0: %+v", groups[0])
+	}
+	if !strings.HasSuffix(groups[0].Files[0], "_001.ts") || !strings.HasSuffix(groups[0].Files[1], "_002.ts") || !strings.HasSuffix(groups[0].Files[2], "_010.ts") {
+		t.Fatalf("unexpected natural segment order: %v", groups[0].Files)
+	}
+	if len(groups[1].Files) != 1 || !strings.HasSuffix(groups[1].Files[0], "21_00_00] 채널 테스트.ts") {
+		t.Fatalf("unexpected group 1: %+v", groups[1])
+	}
+
+	// Include .part files.
+	groups, err = DiscoverGroups([]string{dir}, DiscoverOptions{IncludePart: true}, nil)
+	if err != nil {
+		t.Fatalf("DiscoverGroups with IncludePart failed: %v", err)
+	}
+	if len(groups) != 3 {
+		t.Fatalf("expected 3 groups (part included), got %d", len(groups))
+	}
+
+	// Explicit files preserve input order by default and reject .part without IncludePart.
+	f10 := filepath.Join(dir, "[2026-12-25 20_00_00] 채널 테스트_010.ts")
+	f2 := filepath.Join(dir, "[2026-12-25 20_00_00] 채널 테스트_002.ts")
+	fPart := filepath.Join(dir, "[2026-12-25 22_00_00] 채널 테스트.ts.part")
+	if _, err := DiscoverGroups([]string{fPart}, DiscoverOptions{}, nil); err == nil {
+		t.Fatal("expected error for .part without IncludePart")
+	}
+	exp, err := DiscoverGroups([]string{f10, f2}, DiscoverOptions{Sort: "input"}, nil)
+	if err != nil || len(exp) != 1 || exp[0].Files[0] != f10 || exp[0].Files[1] != f2 {
+		t.Fatalf("expected input order preserved, got %+v err=%v", exp, err)
+	}
+	nat, err := DiscoverGroups([]string{f10, f2}, DiscoverOptions{Sort: "natural"}, nil)
+	if err != nil || len(nat) != 1 || nat[0].Files[0] != f2 || nat[0].Files[1] != f10 {
+		t.Fatalf("expected natural order, got %+v err=%v", nat, err)
+	}
+	// Mixing directory and file is rejected.
+	if _, err := DiscoverGroups([]string{dir, f2}, DiscoverOptions{}, nil); err == nil {
+		t.Fatal("expected error when mixing directory and files")
+	}
+}
+
+func TestNormalizeSingleFileShiftedPTSAndReplace(t *testing.T) {
+	ffmpeg, ffprobe := requireMediaTools(t)
+	dir := t.TempDir()
+	inPath := filepath.Join(dir, "[2026-12-25 20_00_00] ch title.ts")
+	genSyntheticTS(t, ffmpeg, inPath, "320x180", "2", "30")
+
+	// Default keep source -> creates _normalized.ts with start_time near 0.
+	outs, err := Run(context.Background(), Group{
+		BaseName: "[2026-12-25 20_00_00] ch title",
+		Files:    []string{inPath},
+	}, Options{
+		FFmpegPath:  ffmpeg,
+		FFprobePath: ffprobe,
+	})
+	if err != nil {
+		t.Fatalf("Run single normalize failed: %v", err)
+	}
+	if len(outs) != 1 || !strings.HasSuffix(outs[0].Path, "_normalized.ts") {
+		t.Fatalf("unexpected outputs: %+v", outs)
+	}
+	if _, err := os.Stat(inPath); err != nil {
+		t.Fatalf("expected original kept, stat err: %v", err)
+	}
+	// Verify normalized output start_time is reset near 0 (not ~30s).
+	startRaw, err := exec.Command(ffprobe, "-v", "error", "-show_entries", "format=start_time", "-of", "csv=p=0", outs[0].Path).Output()
+	if err != nil {
+		t.Fatalf("ffprobe start_time failed: %v", err)
+	}
+	startSec := parseDurationSec(strings.TrimSpace(string(startRaw)))
+	if startSec > 2.0 {
+		t.Fatalf("expected start_time near 0 after normalization, got %.3fs (raw=%q)", startSec, string(startRaw))
+	}
+
+	// DeleteSource: true replaces the original atomically.
+	outs, err = Run(context.Background(), Group{
+		BaseName: "[2026-12-25 20_00_00] ch title",
+		Files:    []string{inPath},
+	}, Options{
+		FFmpegPath:   ffmpeg,
+		FFprobePath:  ffprobe,
+		DeleteSource: true,
+	})
+	if err != nil {
+		t.Fatalf("Run single replace failed: %v", err)
+	}
+	if len(outs) != 1 || !samePath(outs[0].Path, inPath) || outs[0].DeletedSrc != 1 {
+		t.Fatalf("expected atomic replace of %s, got %+v", inPath, outs)
+	}
+}
+
+func TestMergeSplitSpecialCharsSidecarAndReport(t *testing.T) {
+	ffmpeg, ffprobe := requireMediaTools(t)
+	dir := t.TempDir()
+	// Exercise spaces, brackets, Korean, literal %, and single quote in concat list escaping.
+	base := "[2026-12-25 20_00_00] 테스터 100% live's test"
+	seg1 := filepath.Join(dir, base+"_001.ts")
+	seg2 := filepath.Join(dir, base+"_002.ts")
+	genSyntheticTS(t, ffmpeg, seg1, "320x180", "2", "")
+	genSyntheticTS(t, ffmpeg, seg2, "320x180", "2", "")
+	sc1 := filepath.Join(dir, base+"_001.txt")
+	sc2 := filepath.Join(dir, base+"_002.txt")
+	_ = os.WriteFile(sc1, []byte("원본 긴 제목"), 0o644)
+	_ = os.WriteFile(sc2, []byte("원본 긴 제목"), 0o644)
+
+	var events []report.Event
+	outs, err := Run(context.Background(), Group{
+		BaseName: base,
+		Files:    []string{seg1, seg2},
+		LiveID:   42,
+	}, Options{
+		FFmpegPath:   ffmpeg,
+		FFprobePath:  ffprobe,
+		DeleteSource: true,
+		OnEvent: func(ev report.Event) {
+			events = append(events, ev)
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run merge failed: %v", err)
+	}
+	if len(outs) != 1 {
+		t.Fatalf("expected 1 merged output, got %d", len(outs))
+	}
+	wantOut := filepath.Join(dir, base+".ts")
+	if !samePath(outs[0].Path, wantOut) {
+		t.Fatalf("output=%q want %q", outs[0].Path, wantOut)
+	}
+	if math.Abs(outs[0].Duration-4.0) > 1.5 {
+		t.Fatalf("expected merged duration ~4s, got %.2fs", outs[0].Duration)
+	}
+	// Source chunks and old sidecars deleted; merged sidecar preserved.
+	for _, gone := range []string{seg1, seg2, sc1, sc2} {
+		if _, serr := os.Stat(gone); !os.IsNotExist(serr) {
+			t.Fatalf("expected %s deleted, stat err=%v", gone, serr)
+		}
+	}
+	mergedSC := filepath.Join(dir, base+".txt")
+	data, err := os.ReadFile(mergedSC)
+	if err != nil || string(data) != "원본 긴 제목" {
+		t.Fatalf("expected merged sidecar %s, err=%v data=%q", mergedSC, err, string(data))
+	}
+
+	rawEv, _ := json.Marshal(events)
+	evStr := string(rawEv)
+	if !strings.Contains(evStr, `"kind":"merge"`) || !strings.Contains(evStr, `"state":"succeeded"`) {
+		t.Fatalf("expected merge succeeded event: %s", evStr)
+	}
+	if strings.Contains(evStr, dir) {
+		t.Fatalf("event leaked local directory path: %s", evStr)
+	}
+}
+
+func TestMergeIncompatibleStreamsSplitsLosslessly(t *testing.T) {
+	ffmpeg, ffprobe := requireMediaTools(t)
+	dir := t.TempDir()
+	seg1 := filepath.Join(dir, "[2026-12-25 20_00_00] ch mix_001.ts")
+	seg2 := filepath.Join(dir, "[2026-12-25 20_00_00] ch mix_002.ts")
+	genSyntheticTS(t, ffmpeg, seg1, "640x360", "2", "")
+	genSyntheticTS(t, ffmpeg, seg2, "320x180", "2", "")
+
+	var sawSplit bool
+	outs, err := Run(context.Background(), Group{
+		BaseName: "[2026-12-25 20_00_00] ch mix",
+		Files:    []string{seg1, seg2},
+	}, Options{
+		FFmpegPath:  ffmpeg,
+		FFprobePath: ffprobe,
+		OnEvent: func(ev report.Event) {
+			if ev.Kind == "merge" && ev.State == "split" && ev.Category == "incompatible_streams" {
+				sawSplit = true
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run split merge failed: %v", err)
+	}
+	if !sawSplit {
+		t.Fatal("expected split event for incompatible streams")
+	}
+	if len(outs) != 2 {
+		t.Fatalf("expected 2 outputs (_part1/_part2), got %d", len(outs))
+	}
+	if !strings.HasSuffix(outs[0].Path, "_part1.ts") || !strings.HasSuffix(outs[1].Path, "_part2.ts") {
+		t.Fatalf("unexpected output names: %s, %s", outs[0].Path, outs[1].Path)
+	}
+}
+
+func TestMergeRemuxTSConcatToMP4(t *testing.T) {
+	ffmpeg, ffprobe := requireMediaTools(t)
+	dir := t.TempDir()
+	seg1 := filepath.Join(dir, "[2026-12-25 20_00_00] ch mp4_001.ts")
+	seg2 := filepath.Join(dir, "[2026-12-25 20_00_00] ch mp4_002.ts")
+	genSyntheticTS(t, ffmpeg, seg1, "320x180", "2", "")
+	genSyntheticTS(t, ffmpeg, seg2, "320x180", "2", "")
+
+	outs, err := Run(context.Background(), Group{
+		BaseName: "[2026-12-25 20_00_00] ch mp4",
+		Files:    []string{seg1, seg2},
+	}, Options{
+		FFmpegPath:  ffmpeg,
+		FFprobePath: ffprobe,
+		Format:      "mp4",
+	})
+	if err != nil {
+		t.Fatalf("Run MP4 merge failed: %v", err)
+	}
+	if len(outs) != 1 || !strings.HasSuffix(outs[0].Path, ".mp4") {
+		t.Fatalf("unexpected MP4 output: %+v", outs)
+	}
+	info, err := Probe(context.Background(), ffprobe, outs[0].Path)
+	if err != nil {
+		t.Fatalf("probe MP4 failed: %v", err)
+	}
+	if len(info.Video) != 1 || len(info.Audio) != 1 || math.Abs(info.Duration-4.0) > 1.5 {
+		t.Fatalf("unexpected MP4 media info: %+v", info)
+	}
+}
+
+func TestMergeMissingFFprobeBlocksDeleteSource(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not available")
+	}
+	dir := t.TempDir()
+	seg1 := filepath.Join(dir, "[2026-12-25 20_00_00] ch noprobe_001.ts")
+	seg2 := filepath.Join(dir, "[2026-12-25 20_00_00] ch noprobe_002.ts")
+	genSyntheticTS(t, ffmpeg, seg1, "320x180", "2", "")
+	genSyntheticTS(t, ffmpeg, seg2, "320x180", "2", "")
+
+	// Empty PATH hides ffprobe while explicit FFmpegPath still runs ffmpeg.
+	t.Setenv("PATH", t.TempDir())
+	var sawBlocked bool
+	outs, err := Run(context.Background(), Group{
+		BaseName: "[2026-12-25 20_00_00] ch noprobe",
+		Files:    []string{seg1, seg2},
+	}, Options{
+		FFmpegPath:   ffmpeg,
+		DeleteSource: true,
+		OnEvent: func(ev report.Event) {
+			if ev.Kind == "merge" && ev.Category == "delete_blocked" && ev.Reason == "ffprobe_not_found" {
+				sawBlocked = true
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected merge to proceed without ffprobe, got err=%v", err)
+	}
+	if !sawBlocked {
+		t.Fatal("expected delete_blocked report event when ffprobe is missing")
+	}
+	if len(outs) != 1 || outs[0].DeletedSrc != 0 {
+		t.Fatalf("expected 1 output with 0 deleted sources, got %+v", outs)
+	}
+	for _, kept := range []string{seg1, seg2} {
+		if _, serr := os.Stat(kept); serr != nil {
+			t.Fatalf("expected source kept when ffprobe missing: %s err=%v", kept, serr)
+		}
+	}
+}

@@ -40,9 +40,18 @@ type File struct {
 	Quiet            *bool    `json:"quiet"`
 	Cookies          *Cookies `json:"cookies"`
 	Rclone           *Rclone  `json:"rclone"`
+	Merge            *Merge   `json:"merge"`
 
 	// BaseDir is the directory containing the loaded config file, used for relative path resolution.
 	BaseDir string `json:"-"`
+}
+
+// Merge groups post-recording timestamp normalization and concatenation settings.
+type Merge struct {
+	Enabled      *bool   `json:"enabled"`
+	Format       *string `json:"format"`
+	DeleteSource *bool   `json:"delete_source"`
+	FFprobe      *string `json:"ffprobe"`
 }
 
 // Cookies holds optional Naver auth cookies matching Chzzk-Rekoda's config.json layout.
@@ -245,6 +254,13 @@ func (f *File) Validate() error {
 			}
 		}
 	}
+	if f.Merge != nil && f.Merge.Format != nil {
+		if trimmed := strings.TrimSpace(*f.Merge.Format); trimmed != "" {
+			if _, err := NormalizeMergeFormat(trimmed); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
@@ -256,6 +272,20 @@ func NormalizeFormat(raw string) (string, error) {
 		return v, nil
 	default:
 		return "", fmt.Errorf("unsupported format %q (supported: ts, mkv, webm)", v)
+	}
+}
+
+// NormalizeMergeFormat validates and normalizes a merge output container format.
+// Empty string means keep the input container format.
+func NormalizeMergeFormat(raw string) (string, error) {
+	v := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(raw), "."))
+	switch v {
+	case "":
+		return "", nil
+	case "ts", "mkv", "mp4", "webm":
+		return v, nil
+	default:
+		return "", fmt.Errorf("unsupported merge format %q (supported: ts, mkv, mp4, webm)", v)
 	}
 }
 

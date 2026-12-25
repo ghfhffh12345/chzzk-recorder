@@ -38,6 +38,8 @@ type Event struct {
 	FileName          string   `json:"file_name,omitempty"`
 	Bytes             *int64   `json:"bytes,omitempty"`
 	Attempt           *int     `json:"attempt,omitempty"`
+	InputCount        *int     `json:"input_count,omitempty"`
+	DurationSeconds   *float64 `json:"duration_seconds,omitempty"`
 }
 
 // Writer appends validated JSONL continuity events to disk.

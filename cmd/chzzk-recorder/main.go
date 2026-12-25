@@ -15,11 +15,17 @@ import (
 
 	"chzzk-recorder/internal/chzzk"
 	"chzzk-recorder/internal/config"
+	"chzzk-recorder/internal/merge"
 	"chzzk-recorder/internal/rclone"
 	"chzzk-recorder/internal/recorder"
+	"chzzk-recorder/internal/report"
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "merge" {
+		os.Exit(runMergeCommand(os.Args[2:], os.Stderr))
+	}
+
 	opts, loadedConfig, exitCode, err := resolveOptions(os.Args[1:], os.Getenv, os.Stderr)
 	if err != nil {
 		if exitCode == 0 {
@@ -47,8 +53,8 @@ func main() {
 
 	recCtx, recCancel := context.WithCancel(context.Background())
 	defer recCancel()
-	drainCtx, drainCancel := context.WithCancel(context.Background())
-	defer drainCancel()
+	postCtx, postCancel := context.WithCancel(context.Background())
+	defer postCancel()
 	stopSig := make(chan struct{})
 	defer close(stopSig)
 	var draining atomic.Bool
@@ -57,8 +63,8 @@ func main() {
 		for {
 			select {
 			case <-sigCh:
-				if draining.Load() {
-					drainCancel()
+				if draining.Load() || recCtx.Err() != nil {
+					postCancel()
 					return
 				}
 				recCancel()
@@ -68,14 +74,254 @@ func main() {
 		}
 	}()
 
-	runErr := rec.Run(recCtx)
+	runErr := rec.RunWithPostContext(recCtx, postCtx)
 	draining.Store(true)
-	rec.Drain(drainCtx)
+	rec.Drain(postCtx)
 
 	if runErr != nil {
 		fmt.Fprintf(os.Stderr, "error: %s\n", chzzk.Redact(runErr.Error()))
 		os.Exit(1)
 	}
+}
+
+type mergeCLIOptions struct {
+	Targets      []string
+	OutputDir    string
+	Format       string
+	FFmpegPath   string
+	FFprobePath  string
+	DeleteSource bool
+	IncludePart  bool
+	Sort         string
+	ReportPath   string
+	Verbose      bool
+	Quiet        bool
+}
+
+func runMergeCommand(args []string, errOut io.Writer) int {
+	opts, loadedConfig, exitCode, err := resolveMergeOptions(args, errOut)
+	if err != nil {
+		if exitCode == 0 {
+			return 0
+		}
+		if exitCode != 2 {
+			fmt.Fprintf(errOut, "error: %s\n", chzzk.Redact(err.Error()))
+		}
+		return exitCode
+	}
+	if loadedConfig != "" && !opts.Quiet {
+		fmt.Fprintf(errOut, "loaded config: %s\n", chzzk.Redact(loadedConfig))
+	}
+
+	logf := func(level, msg string) {
+		if level == "debug" && !opts.Verbose {
+			return
+		}
+		if opts.Quiet && level != "error" {
+			return
+		}
+		ts := time.Now().Format("2006-01-02 15:04:05")
+		fmt.Fprintf(errOut, "%s [%s] %s\n", ts, strings.ToUpper(level), chzzk.Redact(msg))
+	}
+
+	var rep *report.Writer
+	if opts.ReportPath != "" {
+		rep, err = report.Open(opts.ReportPath)
+		if err != nil {
+			fmt.Fprintf(errOut, "error: open continuity report: %s\n", chzzk.Redact(err.Error()))
+			return 1
+		}
+		defer func() { _ = rep.Close() }()
+	}
+
+	groups, err := merge.DiscoverGroups(opts.Targets, merge.DiscoverOptions{
+		IncludePart: opts.IncludePart,
+		Sort:        opts.Sort,
+	}, logf)
+	if err != nil {
+		fmt.Fprintf(errOut, "error: %s\n", chzzk.Redact(err.Error()))
+		return 1
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	stopSig := make(chan struct{})
+	defer close(stopSig)
+	go func() {
+		select {
+		case <-sigCh:
+			cancel()
+		case <-stopSig:
+		}
+	}()
+
+	var failed bool
+	for _, g := range groups {
+		if ctx.Err() != nil {
+			failed = true
+			break
+		}
+		if _, err := merge.Run(ctx, g, merge.Options{
+			FFmpegPath:   opts.FFmpegPath,
+			FFprobePath:  opts.FFprobePath,
+			OutputDir:    opts.OutputDir,
+			Format:       opts.Format,
+			DeleteSource: opts.DeleteSource,
+			OnEvent: func(ev report.Event) {
+				rep.Write(ev)
+			},
+			OnLog: logf,
+		}); err != nil {
+			failed = true
+			logf("error", fmt.Sprintf("merge failed for group %s: %s", g.BaseName, chzzk.Redact(err.Error())))
+		}
+	}
+	if failed {
+		return 1
+	}
+	return 0
+}
+
+func resolveMergeOptions(args []string, errOut io.Writer) (mergeCLIOptions, string, int, error) {
+	var (
+		outputDir    string
+		format       string
+		ffmpegPath   string
+		ffprobePath  string
+		deleteSource bool
+		includePart  bool
+		sortMode     = "input"
+		configPath   string
+		reportPath   string
+		verbose      bool
+		quiet        bool
+	)
+
+	fs := flag.NewFlagSet("chzzk-recorder merge", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+
+	fs.StringVar(&outputDir, "o", "", "Output directory (defaults to input file directory; alias for --output)")
+	fs.StringVar(&outputDir, "output", "", "Output directory (defaults to input file directory)")
+	fs.StringVar(&format, "f", "", "Output container format: ts, mkv, mp4, webm (default: keep input; alias for --format)")
+	fs.StringVar(&format, "format", "", "Output container format: ts, mkv, mp4, webm (default: keep input)")
+	fs.StringVar(&ffmpegPath, "ffmpeg", "", "Path to ffmpeg executable (defaults to PATH)")
+	fs.StringVar(&ffprobePath, "ffprobe", "", "Path to ffprobe executable (defaults to PATH)")
+	fs.BoolVar(&deleteSource, "delete-source", false, "Delete source files after ffprobe-verified merge/normalization")
+	fs.BoolVar(&includePart, "include-part", false, "Include incomplete .part media files")
+	fs.StringVar(&sortMode, "sort", sortMode, "Ordering for explicit file lists: input or natural")
+	fs.StringVar(&configPath, "config", "", "Optional config.json path (replaces ./config.json; empty string disables auto-load)")
+	fs.StringVar(&reportPath, "continuity-report", "", "Optional JSONL path for URL/cookie-free merge events")
+	fs.BoolVar(&verbose, "v", false, "Enable verbose debug logging (alias for --verbose)")
+	fs.BoolVar(&verbose, "verbose", false, "Enable verbose debug logging")
+	fs.BoolVar(&quiet, "quiet", false, "Suppress progress output (errors still logged)")
+
+	fs.Usage = func() {
+		fmt.Fprintf(errOut, "Usage: %s merge [flags] <files-or-directory>\n\n", os.Args[0])
+		fmt.Fprintf(errOut, "Losslessly normalize timestamps and merge recorded files (-c copy).\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return mergeCLIOptions{}, "", 0, err
+		}
+		return mergeCLIOptions{}, "", 2, err
+	}
+	if fs.NArg() == 0 {
+		fs.Usage()
+		return mergeCLIOptions{}, "", 2, errors.New("expected at least one file or directory")
+	}
+
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+
+	opts := mergeCLIOptions{
+		Targets: fs.Args(),
+		Sort:    "input",
+	}
+
+	var loadedConfig string
+	cfgPath, found, err := config.Discover(configPath, visited["config"])
+	if err != nil {
+		return mergeCLIOptions{}, "", 1, err
+	}
+	if found {
+		cfg, err := config.Load(cfgPath)
+		if err != nil {
+			return mergeCLIOptions{}, "", 1, err
+		}
+		if cfg.FFmpeg != nil {
+			opts.FFmpegPath = config.ResolveExecutable(cfg.BaseDir, *cfg.FFmpeg)
+		}
+		if cfg.ContinuityReport != nil {
+			opts.ReportPath = config.ResolvePath(cfg.BaseDir, *cfg.ContinuityReport)
+		}
+		if cfg.Verbose != nil {
+			opts.Verbose = *cfg.Verbose
+		}
+		if cfg.Quiet != nil {
+			opts.Quiet = *cfg.Quiet
+		}
+		if cfg.Merge != nil {
+			if cfg.Merge.Format != nil {
+				opts.Format = strings.TrimSpace(*cfg.Merge.Format)
+			}
+			if cfg.Merge.DeleteSource != nil {
+				opts.DeleteSource = *cfg.Merge.DeleteSource
+			}
+			if cfg.Merge.FFprobe != nil {
+				opts.FFprobePath = config.ResolveExecutable(cfg.BaseDir, *cfg.Merge.FFprobe)
+			}
+		}
+		loadedConfig = cfgPath
+	}
+
+	if visited["o"] || visited["output"] {
+		opts.OutputDir = outputDir
+	}
+	if visited["f"] || visited["format"] {
+		opts.Format = format
+	}
+	if visited["ffmpeg"] {
+		opts.FFmpegPath = ffmpegPath
+	}
+	if visited["ffprobe"] {
+		opts.FFprobePath = ffprobePath
+	}
+	if visited["delete-source"] {
+		opts.DeleteSource = deleteSource
+	}
+	if visited["include-part"] {
+		opts.IncludePart = includePart
+	}
+	if visited["sort"] {
+		opts.Sort = sortMode
+	}
+	if visited["continuity-report"] {
+		opts.ReportPath = reportPath
+	}
+	if visited["v"] || visited["verbose"] {
+		opts.Verbose = verbose
+	}
+	if visited["quiet"] {
+		opts.Quiet = quiet
+	}
+
+	normFmt, err := config.NormalizeMergeFormat(opts.Format)
+	if err != nil {
+		return mergeCLIOptions{}, "", 1, err
+	}
+	opts.Format = normFmt
+	opts.Sort = strings.ToLower(strings.TrimSpace(opts.Sort))
+	if opts.Sort != "input" && opts.Sort != "natural" {
+		return mergeCLIOptions{}, "", 1, fmt.Errorf("invalid --sort %q (supported: input, natural)", opts.Sort)
+	}
+	return opts, loadedConfig, 0, nil
 }
 
 func resolveOptions(args []string, getenv func(string) string, errOut io.Writer) (recorder.Options, string, int, error) {
@@ -91,6 +337,10 @@ func resolveOptions(args []string, getenv func(string) string, errOut io.Writer)
 		duration          time.Duration
 		threads           = 2
 		ffmpegPath        string
+		ffprobePath       string
+		mergeEnabled      bool
+		mergeFormat       string
+		deleteSource      bool
 		rcloneDest        string
 		rclonePath        string
 		rcloneConfig      string
@@ -122,7 +372,11 @@ func resolveOptions(args []string, getenv func(string) string, errOut io.Writer)
 	fs.DurationVar(&duration, "duration", 0, "Optional maximum recording duration (Go duration, e.g. 30s, 10m; 0 disables)")
 	fs.IntVar(&threads, "threads", threads, "LL-HLS part prefetch concurrency (1-10)")
 	fs.StringVar(&ffmpegPath, "ffmpeg", "", "Path to ffmpeg executable (defaults to PATH)")
-	fs.StringVar(&rcloneDest, "rclone-dest", "", "Remote destination for completed chunks (remote:path); requires --split >= 1m")
+	fs.StringVar(&ffprobePath, "ffprobe", "", "Path to ffprobe executable (defaults to PATH)")
+	fs.BoolVar(&mergeEnabled, "merge", false, "Normalize timestamps and merge broadcast files after recording ends")
+	fs.StringVar(&mergeFormat, "merge-format", "", "Output format for merged files: ts, mkv, mp4, webm (default: keep input)")
+	fs.BoolVar(&deleteSource, "delete-source", false, "Delete source files after ffprobe-verified merge (requires --merge)")
+	fs.StringVar(&rcloneDest, "rclone-dest", "", "Remote destination for recorded files (remote:path)")
 	fs.StringVar(&rclonePath, "rclone", "", "Path to rclone executable (defaults to PATH)")
 	fs.StringVar(&rcloneConfig, "rclone-config", "", "Optional rclone config file path (--config)")
 	fs.StringVar(&rcloneArgs, "rclone-args", "", "Additional rclone flags (e.g. \"--bwlimit 10M --tpslimit 4\")")
@@ -137,7 +391,7 @@ func resolveOptions(args []string, getenv func(string) string, errOut io.Writer)
 	fs.BoolVar(&quiet, "quiet", false, "Suppress progress output (errors still logged)")
 
 	fs.Usage = func() {
-		fmt.Fprintf(errOut, "Usage: %s [flags] <chzzk-live-url-or-channel-id>\n\n", os.Args[0])
+		fmt.Fprintf(errOut, "Usage:\n  %s [flags] <chzzk-live-url-or-channel-id>\n  %s merge [flags] <files-or-directory>\n\n", os.Args[0], os.Args[0])
 		fmt.Fprintf(errOut, "If ./config.json exists in the working directory, it is loaded automatically unless --config is set.\n")
 		fmt.Fprintf(errOut, "Precedence: CLI flags > env vars > config.json > built-in defaults.\n\n")
 		fmt.Fprintf(errOut, "Example:\n  %s \"https://chzzk.naver.com/live/6ccaebc2569f62344c6fc257f8f2b9ad\"\n\nFlags:\n", os.Args[0])
@@ -246,6 +500,18 @@ func resolveOptions(args []string, getenv func(string) string, errOut io.Writer)
 	}
 	if visited["ffmpeg"] {
 		opts.FFmpegPath = ffmpegPath
+	}
+	if visited["ffprobe"] {
+		opts.FFprobePath = ffprobePath
+	}
+	if visited["merge"] {
+		opts.MergeEnabled = mergeEnabled
+	}
+	if visited["merge-format"] {
+		opts.MergeFormat = mergeFormat
+	}
+	if visited["delete-source"] {
+		opts.MergeDeleteSource = deleteSource
 	}
 	if visited["rclone-dest"] {
 		opts.RcloneDest = rcloneDest
@@ -408,6 +674,20 @@ func applyConfig(opts *recorder.Options, cookies *chzzk.AuthCookies, cfg *config
 			}
 		}
 	}
+	if cfg.Merge != nil {
+		if cfg.Merge.Enabled != nil {
+			opts.MergeEnabled = *cfg.Merge.Enabled
+		}
+		if cfg.Merge.Format != nil {
+			opts.MergeFormat = strings.TrimSpace(*cfg.Merge.Format)
+		}
+		if cfg.Merge.DeleteSource != nil {
+			opts.MergeDeleteSource = *cfg.Merge.DeleteSource
+		}
+		if cfg.Merge.FFprobe != nil {
+			opts.FFprobePath = config.ResolveExecutable(cfg.BaseDir, *cfg.Merge.FFprobe)
+		}
+	}
 	return nil
 }
 
@@ -438,8 +718,13 @@ func validateMergedOptions(opts *recorder.Options) error {
 	if opts.RcloneTimeout < 0 {
 		return fmt.Errorf("rclone-timeout must not be negative (got %s)", opts.RcloneTimeout)
 	}
-	if strings.TrimSpace(opts.RcloneDest) != "" && opts.SplitMinutes <= 0 {
-		return errors.New("--rclone-dest requires --split >= 1m")
+	normMergeFmt, err := config.NormalizeMergeFormat(opts.MergeFormat)
+	if err != nil {
+		return err
+	}
+	opts.MergeFormat = normMergeFmt
+	if opts.MergeDeleteSource && !opts.MergeEnabled {
+		return errors.New("--delete-source requires --merge")
 	}
 	return nil
 }
