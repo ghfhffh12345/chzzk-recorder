@@ -1,6 +1,7 @@
 package recorder
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -638,5 +639,199 @@ func TestEndToEndRcloneSegmentUploadAndDelete(t *testing.T) {
 	}
 	if strings.Contains(repText, "testremote:chzzk") || strings.Contains(repText, remoteRoot) || strings.Contains(repText, "http://") {
 		t.Fatalf("report leaked remote path or URL: %s", repText)
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestEndToEndEndlistDoesNotRerecordWhenAPILagsOpen(t *testing.T) {
+	hlsDir := t.TempDir()
+	initData, segFiles := generateTestFMP4HLS(t, hlsDir)
+	segBytes := make(map[string][]byte)
+	for _, name := range segFiles {
+		b, err := os.ReadFile(filepath.Join(hlsDir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		segBytes[name] = b
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var (
+		mu             sync.Mutex
+		playlistHits   int
+		endlistServed  bool
+		postEndlistHit int
+		srvURL         string
+	)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/service/v3/channels/endchan/live-detail", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		status := "OPEN"
+		liveID := int64(500)
+		title := "First Live"
+		prefix := "/live500"
+		if endlistServed {
+			postEndlistHit++
+			switch {
+			case postEndlistHit <= 3:
+				// Stale OPEN response after #EXT-X-ENDLIST.
+				status, liveID = "OPEN", 500
+			case postEndlistHit == 4:
+				// Brief CLOSE transition.
+				status, liveID = "CLOSE", 500
+			case postEndlistHit <= 6:
+				// Stale cache flapping back to OPEN for the ended broadcast.
+				status, liveID = "OPEN", 500
+			case postEndlistHit == 7:
+				// Brand-new broadcast ID.
+				status, liveID, title, prefix = "OPEN", 501, "Second Live", "/live501"
+			default:
+				status, liveID = "CLOSE", 501
+				cancel()
+			}
+		}
+		mu.Unlock()
+
+		pb := fmt.Sprintf(`{"media":[{"mediaId":"HLS","protocol":"HLS","path":"%s%s/master.m3u8"}]}`, srvURL, prefix)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": 200,
+			"content": map[string]any{
+				"status":           status,
+				"liveId":           liveID,
+				"liveTitle":        title,
+				"channel":          map[string]string{"channelName": "EndChan"},
+				"livePlaybackJson": pb,
+			},
+		})
+	})
+
+	masterHandler := func(prefix string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360,FRAME-RATE=30.000,CODECS=\"avc1.64001f,mp4a.40.2\"\n%s%s/360p/index.m3u8\n", srvURL, prefix)
+		}
+	}
+	mux.HandleFunc("/live500/master.m3u8", masterHandler("/live500"))
+	mux.HandleFunc("/live501/master.m3u8", masterHandler("/live501"))
+
+	writePlaylist := func(w http.ResponseWriter, prefix string, segs []string, endlist bool, baseTime time.Time) {
+		var b strings.Builder
+		b.WriteString("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n")
+		fmt.Fprintf(&b, "#EXT-X-MAP:URI=\"%s%s/360p/init.mp4\"\n", srvURL, prefix)
+		for i, name := range segs {
+			fmt.Fprintf(&b, "#EXT-X-PROGRAM-DATE-TIME:%s\n", baseTime.Add(time.Duration(i)*time.Second).Format(time.RFC3339Nano))
+			fmt.Fprintf(&b, "#EXTINF:1.000,\n%s%s/360p/%s\n", srvURL, prefix, name)
+		}
+		if endlist {
+			b.WriteString("#EXT-X-ENDLIST\n")
+		}
+		_, _ = w.Write([]byte(b.String()))
+	}
+
+	base500 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	mux.HandleFunc("/live500/360p/index.m3u8", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		playlistHits++
+		hit := playlistHits
+		if hit >= 2 {
+			endlistServed = true
+		}
+		mu.Unlock()
+		if hit == 1 {
+			writePlaylist(w, "/live500", segFiles[:2], false, base500)
+			return
+		}
+		writePlaylist(w, "/live500", segFiles, true, base500)
+	})
+	base501 := time.Date(2026, 12, 25, 11, 0, 0, 0, time.UTC)
+	mux.HandleFunc("/live501/360p/index.m3u8", func(w http.ResponseWriter, r *http.Request) {
+		writePlaylist(w, "/live501", segFiles, true, base501)
+	})
+	for _, prefix := range []string{"/live500", "/live501"} {
+		p := prefix
+		mux.HandleFunc(p+"/360p/init.mp4", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(initData) })
+		mux.HandleFunc(p+"/360p/", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(segBytes[filepath.Base(r.URL.Path)])
+		})
+	}
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	srvURL = srv.URL
+
+	outDir := t.TempDir()
+	reportPath := filepath.Join(outDir, "continuity.jsonl")
+	var logs syncBuffer
+	rec, err := New(Options{
+		ChannelID:    "endchan",
+		OutputDir:    outDir,
+		Format:       "ts",
+		Quality:      "best",
+		Wait:         true,
+		Once:         false,
+		PollInterval: 25 * time.Millisecond,
+		ReportPath:   reportPath,
+		APIBaseURL:   srv.URL + "/service/v3/channels/%s/live-detail",
+		Out:          &logs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rec.Close() }()
+
+	if err := rec.Run(ctx); err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+
+	entries, err := os.ReadDir(outDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tsFiles []string
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".ts") {
+			st, serr := os.Stat(filepath.Join(outDir, e.Name()))
+			if serr == nil && st.Size() > 0 {
+				tsFiles = append(tsFiles, e.Name())
+			}
+		}
+	}
+	if len(tsFiles) != 2 {
+		t.Fatalf("expected exactly 2 .ts files (one per liveId), got %d: %v\nlogs:\n%s", len(tsFiles), tsFiles, logs.String())
+	}
+
+	logStr := logs.String()
+	if strings.Contains(logStr, "reconnecting to") {
+		t.Fatalf("unexpected reconnect after #EXT-X-ENDLIST:\n%s", logStr)
+	}
+	if !strings.Contains(logStr, "broadcast ended for EndChan") || !strings.Contains(logStr, "broadcast 500 for EndChan already ended") {
+		t.Fatalf("expected ended/already-ended log messages:\n%s", logStr)
+	}
+
+	repBytes, err := os.ReadFile(reportPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repStr := string(repBytes)
+	if !strings.Contains(repStr, `"live_id":500`) || !strings.Contains(repStr, `"live_id":501`) || strings.Count(repStr, `"reason":"broadcast_ended"`) != 2 {
+		t.Fatalf("expected broadcast_ended boundary events for both 500 and 501:\n%s", repStr)
 	}
 }

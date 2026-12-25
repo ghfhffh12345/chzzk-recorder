@@ -358,7 +358,7 @@ func (e *Engine) Run(ctx context.Context) Result {
 	res.SelectedRendition = e.cfg.Rendition
 	res.SelectedCDN = e.selectedCDN
 	res.SelectedMode = e.selectedMode
-	res.Ended = e.source.isEnded()
+	res.Ended = e.source.isEnded() || res.Reason == "broadcast_ended"
 	res.Changed = e.source.isChanged()
 	e.deliveryMu.Unlock()
 	return res
@@ -563,6 +563,7 @@ func (e *Engine) workerLoop(ctx context.Context, queueCh chan<- *queuedItem, set
 			queued = true
 		}
 		if pl.IsEndlist && !manifest.History {
+			setTerminal("boundary", "broadcast_ended")
 			return
 		}
 		if !queued && time.Since(e.source.getLastProgress()) >= 5*time.Second {

@@ -252,6 +252,7 @@ func (r *Recorder) Run(ctx context.Context) error {
 
 	var (
 		currentLiveID int64
+		endedLiveID   int64
 		resume        *continuity.ResumeState
 		lookbackUsed  bool
 		failures      int
@@ -296,6 +297,19 @@ func (r *Recorder) Run(ctx context.Context) error {
 			continue
 		}
 
+		if detail.LiveID > 0 && detail.LiveID == endedLiveID {
+			if bufDir != "" {
+				_ = os.RemoveAll(bufDir)
+				bufDir = ""
+			}
+			if r.opts.Once || !r.opts.Wait {
+				return nil
+			}
+			r.logf("info", "broadcast %d for %s already ended; waiting %s...", detail.LiveID, detail.ChannelName, r.opts.PollInterval)
+			sleepCtx(ctx, r.opts.PollInterval)
+			continue
+		}
+
 		if detail.MembershipBenefitType == chzzk.MembershipMemberOnly && !r.api.HasAuthCookies() {
 			r.logf("error", "%s requires membership authentication (set NID_AUT and NID_SES)", detail.ChannelName)
 			return errors.New("membership authentication required")
@@ -320,6 +334,7 @@ func (r *Recorder) Run(ctx context.Context) error {
 		// Reset resume/lookback when switching to a new broadcast ID.
 		if detail.LiveID != currentLiveID {
 			currentLiveID = detail.LiveID
+			endedLiveID = 0
 			resume = nil
 			lookbackUsed = false
 			failures = 0
@@ -378,16 +393,23 @@ func (r *Recorder) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			break
 		}
-		if res.Boundary {
-			if res.Ended || res.Reason == "broadcast_ended" {
-				resume = nil
-				r.logf("info", "broadcast ended for %s", detail.ChannelName)
-				if r.opts.Once || !r.opts.Wait {
-					return nil
-				}
-				sleepCtx(ctx, r.opts.PollInterval)
-				continue
+		if (res.Boundary && (res.Ended || res.Reason == "broadcast_ended")) || res.Ended {
+			resume = nil
+			if detail.LiveID > 0 {
+				endedLiveID = detail.LiveID
 			}
+			if bufDir != "" {
+				_ = os.RemoveAll(bufDir)
+				bufDir = ""
+			}
+			r.logf("info", "broadcast ended for %s", detail.ChannelName)
+			if r.opts.Once || !r.opts.Wait {
+				return nil
+			}
+			sleepCtx(ctx, r.opts.PollInterval)
+			continue
+		}
+		if res.Boundary {
 			if res.Changed || res.Reason == "broadcast_changed" {
 				resume = nil
 				continue
@@ -397,15 +419,6 @@ func (r *Recorder) Run(ctx context.Context) error {
 				r.logf("info", "reopening recording at %s (%s)", res.Resume.From.Local().Format("15:04:05.000"), res.Reason)
 				continue
 			}
-		}
-		if res.Ended {
-			resume = nil
-			r.logf("info", "broadcast ended for %s", detail.ChannelName)
-			if r.opts.Once || !r.opts.Wait {
-				return nil
-			}
-			sleepCtx(ctx, r.opts.PollInterval)
-			continue
 		}
 
 		if res.BytesWritten > 0 && time.Duration(res.SegmentsWritten)*time.Second >= StableRecordingWindow {
