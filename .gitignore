@@ -1,0 +1,39 @@
+# Built binaries
+/chzzk-recorder
+/chzzk-recorder.exe
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Go test & coverage artifacts
+*.test
+*.out
+
+# Recordings, partial outputs, and recovery buffers
+*.ts
+*.mkv
+*.webm
+*.mp4
+*.m4s
+*.part
+.chzzk-buffer-*/
+*.jsonl
+
+# Local config, logs, and credentials
+config.json
+*.log
+.env
+.env.*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+
+# Agent tooling
+.agents/
+skills-lock.json

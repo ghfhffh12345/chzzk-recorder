@@ -1,0 +1,923 @@
+package recorder
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"chzzk-recorder/internal/chzzk"
+	"chzzk-recorder/internal/continuity"
+	"chzzk-recorder/internal/hls"
+	"chzzk-recorder/internal/report"
+)
+
+const (
+	FFmpegFinalizeTimeout  = 60 * time.Second
+	ReconnectBaseDelay     = 2 * time.Second
+	ReconnectMaxDelay      = 30 * time.Second
+	StableRecordingWindow  = 60 * time.Second
+	DefaultPollInterval    = 60 * time.Second
+)
+
+var (
+	outTimePattern = regexp.MustCompile(`(\d+):(\d+):(\d+)\.(\d+)`)
+)
+
+// Options configures the recorder CLI behavior.
+type Options struct {
+	ChannelID      string
+	OutputDir      string
+	Format         string // "ts", "mkv", "webm"
+	Quality        string // "best" or specific like "1080p60"
+	SplitMinutes   int
+	Lookback       time.Duration
+	Wait           bool
+	Once           bool
+	PollInterval   time.Duration
+	Threads        int
+	FFmpegPath     string
+	Cookies        chzzk.AuthCookies
+	ReportPath     string
+	Duration       time.Duration
+	Verbose        bool
+	APIBaseURL     string // optional override for testing
+	Quiet          bool
+	Out            io.Writer
+}
+
+// Progress holds live FFmpeg recording metrics.
+type Progress struct {
+	ChannelName string
+	Rendition   string
+	CDN         string
+	Mode        string
+	Bitrate     string
+	Speed       string
+	TotalSize   string
+	OutTime     string
+	StartTime   string
+}
+
+// Recorder orchestrates live detection, quality selection, continuity streaming, and FFmpeg muxing.
+type Recorder struct {
+	opts     Options
+	api      *chzzk.Client
+	cdnHTTP  *http.Client
+	reporter *report.Writer
+	out      io.Writer
+
+	logMu    sync.Mutex
+	progMu   sync.Mutex
+	lastProg Progress
+}
+
+// New validates options and initializes a Recorder.
+func New(opts Options) (*Recorder, error) {
+	if opts.OutputDir == "" {
+		opts.OutputDir = "."
+	}
+	opts.Format = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(opts.Format), "."))
+	if opts.Format == "" {
+		opts.Format = "ts"
+	}
+	if opts.Format != "ts" && opts.Format != "mkv" && opts.Format != "webm" {
+		return nil, fmt.Errorf("unsupported format %q (supported: ts, mkv, webm)", opts.Format)
+	}
+	if opts.Quality == "" {
+		opts.Quality = "best"
+	}
+	if opts.SplitMinutes < 0 {
+		opts.SplitMinutes = 0
+	}
+	if opts.SplitMinutes > 10080 {
+		opts.SplitMinutes = 10080
+	}
+	if opts.PollInterval <= 0 {
+		opts.PollInterval = DefaultPollInterval
+	}
+	if opts.Threads <= 0 {
+		opts.Threads = 2
+	}
+	if opts.Threads > 10 {
+		opts.Threads = 10
+	}
+	if opts.Out == nil {
+		opts.Out = os.Stderr
+	}
+	if opts.FFmpegPath == "" {
+		p, err := FindFFmpeg()
+		if err != nil {
+			return nil, err
+		}
+		opts.FFmpegPath = p
+	}
+
+	api := chzzk.NewClient(opts.Cookies)
+	if opts.APIBaseURL != "" {
+		api.SetBaseURL(opts.APIBaseURL)
+	}
+
+	var rep *report.Writer
+	if opts.ReportPath != "" {
+		var err error
+		rep, err = report.Open(opts.ReportPath)
+		if err != nil {
+			return nil, fmt.Errorf("open continuity report: %w", err)
+		}
+	}
+
+	return &Recorder{
+		opts:     opts,
+		api:      api,
+		cdnHTTP:  &http.Client{Timeout: 10 * time.Second},
+		reporter: rep,
+		out:      opts.Out,
+	}, nil
+}
+
+// Close releases optional report resources.
+func (r *Recorder) Close() error {
+	return r.reporter.Close()
+}
+
+// FindFFmpeg locates bundled ffmpeg (Windows) or ffmpeg on PATH.
+func FindFFmpeg() (string, error) {
+	if runtime.GOOS == "windows" {
+		if exe, err := os.Executable(); err == nil {
+			bundled := filepath.Join(filepath.Dir(exe), "ffmpeg", "bin", "ffmpeg.exe")
+			if st, serr := os.Stat(bundled); serr == nil && !st.IsDir() {
+				return bundled, nil
+			}
+		}
+	}
+	p, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		return "", errors.New("ffmpeg not found in PATH; please install FFmpeg or pass --ffmpeg")
+	}
+	return p, nil
+}
+
+func (r *Recorder) logf(level, format string, args ...any) {
+	if level == "debug" && !r.opts.Verbose {
+		return
+	}
+	if r.opts.Quiet && level != "error" {
+		return
+	}
+	msg := chzzk.Redact(fmt.Sprintf(format, args...))
+	ts := time.Now().Format("2006-01-02 15:04:05")
+	r.logMu.Lock()
+	fmt.Fprintf(r.out, "%s [%s] %s\n", ts, strings.ToUpper(level), msg)
+	r.logMu.Unlock()
+}
+
+// Run monitors the target channel and records broadcasts until ctx is cancelled (or --once / --duration finishes).
+func (r *Recorder) Run(ctx context.Context) error {
+	if r.opts.Duration > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, r.opts.Duration)
+		defer cancel()
+	}
+
+	var (
+		currentLiveID int64
+		resume        *continuity.ResumeState
+		lookbackUsed  bool
+		failures      int
+		bufDir        string
+		bufLiveID     int64
+	)
+	defer func() {
+		if bufDir != "" {
+			_ = os.RemoveAll(bufDir)
+		}
+	}()
+
+	for ctx.Err() == nil {
+		detail, err := r.api.GetLiveDetail(ctx, r.opts.ChannelID)
+		if err != nil {
+			if ctx.Err() != nil {
+				break
+			}
+			r.logf("error", "failed to fetch live info: %v", err)
+			if r.opts.Once {
+				return err
+			}
+			sleepCtx(ctx, r.opts.PollInterval)
+			continue
+		}
+		if detail == nil || detail.Status != chzzk.StatusOpen {
+			if detail != nil && detail.Status == chzzk.StatusBlock {
+				r.logf("error", "channel %s is blocked", r.opts.ChannelID)
+				return errors.New("channel is blocked")
+			}
+			if bufDir != "" {
+				_ = os.RemoveAll(bufDir)
+				bufDir = ""
+			}
+			if r.opts.Once || !r.opts.Wait {
+				r.logf("info", "channel %s is not live", r.opts.ChannelID)
+				return nil
+			}
+			r.logf("info", "channel %s is offline; waiting %s...", r.opts.ChannelID, r.opts.PollInterval)
+			sleepCtx(ctx, r.opts.PollInterval)
+			continue
+		}
+
+		if detail.MembershipBenefitType == chzzk.MembershipMemberOnly && !r.api.HasAuthCookies() {
+			r.logf("error", "%s requires membership authentication (set NID_AUT and NID_SES)", detail.ChannelName)
+			return errors.New("membership authentication required")
+		}
+		if len(detail.SourcePaths) == 0 {
+			if detail.MembershipBenefitType == chzzk.MembershipMemberOnly {
+				r.logf("error", "%s requires valid membership cookies (NID_AUT/NID_SES)", detail.ChannelName)
+				return errors.New("membership access denied")
+			}
+			if detail.Adult {
+				r.logf("error", "%s is age-restricted; valid adult-verified cookies (NID_AUT/NID_SES) required", detail.ChannelName)
+				return errors.New("adult verification required")
+			}
+			r.logf("warn", "%s has no playable HLS sources yet", detail.ChannelName)
+			if r.opts.Once || !r.opts.Wait {
+				return errors.New("no playable HLS sources")
+			}
+			sleepCtx(ctx, r.opts.PollInterval)
+			continue
+		}
+
+		// Reset resume/lookback when switching to a new broadcast ID.
+		if detail.LiveID != currentLiveID {
+			currentLiveID = detail.LiveID
+			resume = nil
+			lookbackUsed = false
+			failures = 0
+		}
+
+		sel, err := r.resolveInitialVariant(ctx, detail, resume)
+		if err != nil {
+			if ctx.Err() != nil {
+				break
+			}
+			r.logf("warn", "could not resolve stream variant for %s: %v", detail.ChannelName, err)
+			if r.opts.Once || !r.opts.Wait {
+				return err
+			}
+			sleepCtx(ctx, reconnectDelay(failures+1))
+			failures++
+			continue
+		}
+
+		if bufDir != "" && bufLiveID != detail.LiveID {
+			_ = os.RemoveAll(bufDir)
+			bufDir = ""
+		}
+		if err := os.MkdirAll(r.opts.OutputDir, 0o755); err != nil {
+			return fmt.Errorf("create output directory: %w", err)
+		}
+		if bufDir == "" {
+			if td, terr := os.MkdirTemp(r.opts.OutputDir, ".chzzk-buffer-*"); terr == nil {
+				bufDir = td
+				bufLiveID = detail.LiveID
+			} else {
+				r.logf("warn", "could not create disk recovery buffer: %v", terr)
+			}
+		}
+
+		lookback := time.Duration(0)
+		if r.opts.Lookback > 0 && !lookbackUsed && resume == nil {
+			lookback = r.opts.Lookback
+		}
+
+		res, attemptErr := r.recordAttempt(ctx, detail, sel, resume, lookback, bufDir)
+		lookbackUsed = true
+		if attemptErr != nil && ctx.Err() == nil {
+			r.logf("error", "recording attempt failed: %v", attemptErr)
+		}
+
+		if ctx.Err() != nil {
+			break
+		}
+		if res.Boundary {
+			if res.Ended || res.Reason == "broadcast_ended" {
+				resume = nil
+				r.logf("info", "broadcast ended for %s", detail.ChannelName)
+				if r.opts.Once || !r.opts.Wait {
+					return nil
+				}
+				sleepCtx(ctx, r.opts.PollInterval)
+				continue
+			}
+			if res.Changed || res.Reason == "broadcast_changed" {
+				resume = nil
+				continue
+			}
+			if res.Resume != nil && res.Resume.HasFrom {
+				resume = res.Resume
+				r.logf("info", "reopening recording at %s (%s)", res.Resume.From.Local().Format("15:04:05.000"), res.Reason)
+				continue
+			}
+		}
+		if res.Ended {
+			resume = nil
+			r.logf("info", "broadcast ended for %s", detail.ChannelName)
+			if r.opts.Once || !r.opts.Wait {
+				return nil
+			}
+			sleepCtx(ctx, r.opts.PollInterval)
+			continue
+		}
+
+		if res.BytesWritten > 0 && time.Duration(res.SegmentsWritten)*time.Second >= StableRecordingWindow {
+			failures = 0
+		}
+		failures++
+		delay := reconnectDelay(failures)
+		if r.opts.Once {
+			return attemptErr
+		}
+		r.logf("info", "reconnecting to %s in %s (attempt %d)...", detail.ChannelName, delay, failures)
+		sleepCtx(ctx, delay)
+	}
+	return nil
+}
+
+type resolvedStream struct {
+	URL       string
+	Mode      string
+	CDN       string
+	Rendition string
+	Variant   hls.Variant
+}
+
+func (r *Recorder) resolveInitialVariant(ctx context.Context, detail *chzzk.LiveDetail, resume *continuity.ResumeState) (*resolvedStream, error) {
+	wantRendition := ""
+	if resume != nil && resume.LiveID == detail.LiveID && resume.Rendition != "" && resume.Rendition != "unknown" {
+		wantRendition = resume.Rendition
+	}
+	for _, sp := range detail.SourcePaths {
+		if sp.History {
+			continue
+		}
+		body, err := r.fetchText(ctx, sp.URL)
+		if err != nil {
+			continue
+		}
+		pl, err := hls.Parse(body, sp.URL)
+		if err != nil {
+			continue
+		}
+		if !pl.IsMaster {
+			if len(pl.Media.Segments) == 0 || pl.Media.IFramesOnly {
+				continue
+			}
+			rend := hls.QualityFromURL(sp.URL)
+			if rend == "" {
+				rend = "source"
+			}
+			return &resolvedStream{
+				URL:       sp.URL,
+				Mode:      sp.Mode,
+				CDN:       sp.CDN,
+				Rendition: rend,
+			}, nil
+		}
+		var chosen hls.Variant
+		ok := false
+		if wantRendition != "" {
+			for _, v := range pl.Master.Variants {
+				if hls.MatchesVariant(v, wantRendition) {
+					chosen = v
+					ok = true
+					break
+				}
+			}
+		}
+		if !ok {
+			chosen, ok = hls.SelectVariant(pl.Master.Variants, r.opts.Quality)
+		}
+		if !ok {
+			continue
+		}
+		// If this source is an Akamai probe, verify non-Korean segment & media reachability before selecting as initial.
+		if sp.Probe {
+			mediaBody, merr := r.fetchText(ctx, chosen.URI)
+			if merr != nil {
+				continue
+			}
+			mpl, perr := hls.Parse(mediaBody, chosen.URI)
+			if perr != nil || mpl.IsMaster || len(mpl.Media.Segments) == 0 {
+				continue
+			}
+			if chzzk.CDNFromURL(mpl.Media.Segments[0].URI) == chzzk.CDNKorean {
+				continue
+			}
+		}
+		return &resolvedStream{
+			URL:       chosen.URI,
+			Mode:      sp.Mode,
+			CDN:       sp.CDN,
+			Rendition: hls.VariantLabel(chosen),
+			Variant:   chosen,
+		}, nil
+	}
+	return nil, errors.New("no valid HLS streams found")
+}
+
+func (r *Recorder) fetchText(ctx context.Context, rawURL string) (string, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header = chzzk.CommonHeaders()
+	resp, err := r.cdnHTTP.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+func (r *Recorder) recordAttempt(
+	ctx context.Context,
+	detail *chzzk.LiveDetail,
+	sel *resolvedStream,
+	resume *continuity.ResumeState,
+	lookback time.Duration,
+	bufDir string,
+) (continuity.Result, error) {
+	channelName := SanitizeFilenameComponent(detail.ChannelName, r.opts.ChannelID)
+	liveTitle := SanitizeFilenameComponent(detail.LiveTitle, "untitled")
+	startTime := time.Now()
+	displayTime := startTime.Format("2006-01-02 15:04:05")
+	safeTime := startTime.Format("2006-01-02 15_04_05")
+	baseName := fmt.Sprintf("[%s] %s %s", safeTime, channelName, liveTitle)
+
+	splitSeconds := r.opts.SplitMinutes * 60
+	var (
+		tempPath       string
+		finalPath      string
+		outputPath     string
+		segTemplate    string
+		reservedPath   string
+		titleShortened bool
+		err            error
+	)
+	if splitSeconds > 0 {
+		outputPath, segTemplate, titleShortened, err = ReserveSegmentTemplate(r.opts.OutputDir, baseName, r.opts.Format)
+		if err != nil {
+			return continuity.Result{}, err
+		}
+		reservedPath = filepath.Join(r.opts.OutputDir, segmentFilename(segTemplate, 1))
+	} else {
+		tempPath, finalPath, titleShortened, err = ReserveRecordingPaths(r.opts.OutputDir, baseName, r.opts.Format)
+		if err != nil {
+			return continuity.Result{}, err
+		}
+		outputPath = tempPath
+		reservedPath = tempPath
+	}
+
+	defer func() {
+		if reservedPath != "" {
+			if st, serr := os.Stat(reservedPath); serr == nil && st.Size() == 0 {
+				_ = os.Remove(reservedPath)
+			}
+		}
+	}()
+
+	args := BuildFFmpegArgs(r.opts.Format, outputPath, splitSeconds)
+	cmd := exec.Command(r.opts.FFmpegPath, args...)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return continuity.Result{}, err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return continuity.Result{}, err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		return continuity.Result{}, fmt.Errorf("start ffmpeg: %w", err)
+	}
+
+	r.logf("info", "recording %s [%s] (%s/%s) -> %s", detail.ChannelName, sel.Rendition, sel.CDN, sel.Mode, filepath.Base(outputPath))
+	if detail.LiveTitle != "" {
+		r.logf("info", "title: %s", detail.LiveTitle)
+	}
+	if sel.Variant.Width > 0 && sel.Variant.Height > 0 {
+		r.logf("info", "stream: %dx%d @ %.2ffps (%d bps)", sel.Variant.Width, sel.Variant.Height, sel.Variant.FrameRate, sel.Variant.Bandwidth)
+	}
+
+	r.progMu.Lock()
+	r.lastProg = Progress{
+		ChannelName: detail.ChannelName,
+		Rendition:   sel.Rendition,
+		CDN:         sel.CDN,
+		Mode:        sel.Mode,
+		StartTime:   displayTime,
+	}
+	r.progMu.Unlock()
+
+	var (
+		stderrWG   sync.WaitGroup
+		ffDiagMu   sync.Mutex
+		ffDiagLine []string
+	)
+	recordFFDiag := func(line string) {
+		ffDiagMu.Lock()
+		ffDiagLine = append(ffDiagLine, line)
+		if len(ffDiagLine) > 20 {
+			ffDiagLine = ffDiagLine[len(ffDiagLine)-20:]
+		}
+		ffDiagMu.Unlock()
+	}
+	stderrWG.Add(1)
+	go func() {
+		defer stderrWG.Done()
+		r.readFFmpegProgress(stderr, tempPath, r.opts.OutputDir, segTemplate, recordFFDiag)
+	}()
+
+	paths := make([]continuity.SourcePath, len(detail.SourcePaths))
+	for i, sp := range detail.SourcePaths {
+		paths[i] = continuity.SourcePath{
+			URL:     sp.URL,
+			History: sp.History,
+			Mode:    sp.Mode,
+			CDN:     sp.CDN,
+			Probe:   sp.Probe,
+		}
+	}
+
+	eng := continuity.NewEngine(continuity.Config{
+		LiveID:            detail.LiveID,
+		Rendition:         sel.Rendition,
+		InitialURL:        sel.URL,
+		InitialMode:       sel.Mode,
+		InitialCDN:        sel.CDN,
+		Paths:             paths,
+		TimeMachineActive: detail.TimeMachineActive,
+		Lookback:          lookback,
+		Resume:            resume,
+		Threads:           r.opts.Threads,
+		BufferDir:         bufDir,
+		Provider: func(pctx context.Context) (*continuity.Snapshot, error) {
+			d, derr := r.api.GetLiveDetail(pctx, r.opts.ChannelID)
+			if derr != nil {
+				return nil, derr
+			}
+			if d == nil || d.Status != chzzk.StatusOpen {
+				return nil, nil
+			}
+			spList := make([]continuity.SourcePath, len(d.SourcePaths))
+			for i, sp := range d.SourcePaths {
+				spList[i] = continuity.SourcePath{
+					URL:     sp.URL,
+					History: sp.History,
+					Mode:    sp.Mode,
+					CDN:     sp.CDN,
+					Probe:   sp.Probe,
+				}
+			}
+			return &continuity.Snapshot{
+				LiveID:            d.LiveID,
+				Paths:             spList,
+				TimeMachineActive: d.TimeMachineActive,
+			}, nil
+		},
+		OnEvent: func(ev report.Event) {
+			ev.ChannelID = r.opts.ChannelID
+			r.reporter.Write(ev)
+			switch ev.Kind {
+			case "start":
+				if ev.RequestedSeconds != nil && *ev.RequestedSeconds > 0 && ev.AvailableSeconds != nil {
+					r.logf("info", "lookback started with %.0fs available", *ev.AvailableSeconds)
+				}
+			case "source":
+				if ev.State == "selected" {
+					r.logf("info", "active source: %s (%s)", ev.CDN, ev.Mode)
+				}
+			case "recovery_started":
+				r.logf("warn", "stream stall detected; starting recovery (at %s)", ev.At)
+			}
+		},
+		OnLog: func(level, msg string) {
+			r.logf(level, "%s", msg)
+		},
+	}, stdin)
+
+	res := eng.Run(ctx)
+	// Signal EOF so ffmpeg flushes container headers/trailers cleanly.
+	_ = stdin.Close()
+
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
+	var ffErr error
+	select {
+	case ffErr = <-waitCh:
+	case <-time.After(FFmpegFinalizeTimeout):
+		r.logf("warn", "ffmpeg finalize timed out; terminating")
+		_ = cmd.Process.Kill()
+		ffErr = <-waitCh
+	}
+	stderrWG.Wait()
+
+	if !r.opts.Quiet {
+		fmt.Fprintln(r.out)
+	}
+
+	if splitSeconds > 0 && segTemplate != "" {
+		files := listSegmentFiles(r.opts.OutputDir, segTemplate)
+		var saved []string
+		for _, f := range files {
+			st, serr := os.Stat(f)
+			if serr != nil {
+				continue
+			}
+			if st.Size() == 0 {
+				_ = os.Remove(f)
+				continue
+			}
+			saved = append(saved, f)
+		}
+		if len(saved) == 0 {
+			r.logf("warn", "no non-empty segments recorded")
+		} else {
+			for _, f := range saved {
+				if titleShortened && detail.LiveTitle != "" {
+					if serr := SaveOriginalTitle(f, detail.LiveTitle); serr != nil {
+						r.logf("warn", "failed to save title sidecar: %v", serr)
+					}
+				}
+				r.logf("info", "saved segment: %s", f)
+			}
+		}
+	} else if tempPath != "" {
+		st, serr := os.Stat(tempPath)
+		if serr == nil {
+			if st.Size() == 0 {
+				_ = os.Remove(tempPath)
+				r.logf("warn", "empty recording discarded")
+			} else if ffErr != nil {
+				ffDiagMu.Lock()
+				diag := strings.Join(ffDiagLine, " | ")
+				ffDiagMu.Unlock()
+				if diag != "" {
+					r.logf("warn", "ffmpeg exited with error (%v: %s); incomplete file kept at %s", ffErr, diag, tempPath)
+				} else {
+					r.logf("warn", "ffmpeg exited with error (%v); incomplete file kept at %s", ffErr, tempPath)
+				}
+				if titleShortened && detail.LiveTitle != "" {
+					_ = SaveOriginalTitle(tempPath, detail.LiveTitle)
+				}
+			} else {
+				dest, uerr := UniquePath(finalPath)
+				if uerr != nil {
+					dest = finalPath
+				}
+				if rerr := os.Rename(tempPath, dest); rerr != nil {
+					r.logf("warn", "failed to rename %s -> %s: %v", tempPath, dest, rerr)
+				} else {
+					r.logf("info", "saved: %s (%s)", dest, formatBytes(st.Size()))
+					if titleShortened && detail.LiveTitle != "" {
+						if serr := SaveOriginalTitle(dest, detail.LiveTitle); serr != nil {
+							r.logf("warn", "failed to save title sidecar: %v", serr)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return res, ffErr
+}
+
+// BuildFFmpegArgs constructs the FFmpeg command line matching Chzzk-Rekoda's container options.
+func BuildFFmpegArgs(format, outputPath string, splitSeconds int) []string {
+	args := []string{
+		"-hide_banner",
+		"-nostats",
+		"-loglevel", "warning",
+		"-fflags", "+genpts+discardcorrupt",
+		"-i", "pipe:0",
+		"-y",
+	}
+
+	if format == "webm" {
+		args = append(args,
+			"-c:v", "libvpx-vp9",
+			"-deadline", "realtime",
+			"-cpu-used", "5",
+			"-b:v", "0",
+			"-crf", "32",
+			"-c:a", "libopus",
+			"-b:a", "128k",
+		)
+	} else {
+		args = append(args,
+			"-c", "copy",
+			"-map_metadata", "0",
+		)
+	}
+
+	args = append(args, "-progress", "pipe:2")
+	if format == "ts" || format == "mkv" {
+		args = append(args, "-copy_unknown")
+	}
+
+	if splitSeconds > 0 {
+		segFmt := map[string]string{
+			"ts":   "mpegts",
+			"mkv":  "matroska",
+			"webm": "webm",
+		}[format]
+		args = append(args,
+			"-f", "segment",
+			"-segment_time", strconv.Itoa(splitSeconds),
+			"-segment_start_number", "1",
+			"-reset_timestamps", "1",
+			"-segment_format", segFmt,
+		)
+		if format == "ts" {
+			args = append(args, "-segment_format_options", "mpegts_flags=resend_headers:mpegts_copyts=0")
+		}
+		args = append(args, EscapeFFmpegSegmentPath(outputPath))
+		return args
+	}
+
+	switch format {
+	case "ts":
+		args = append(args,
+			"-f", "mpegts",
+			"-mpegts_flags", "resend_headers",
+			"-mpegts_copyts", "0",
+			"-avoid_negative_ts", "make_zero",
+			"-muxpreload", "0",
+			"-muxdelay", "0",
+			"-avioflags", "direct",
+			outputPath,
+		)
+	case "mkv":
+		args = append(args, "-f", "matroska", outputPath)
+	case "webm":
+		args = append(args, "-f", "webm", outputPath)
+	}
+	return args
+}
+
+func (r *Recorder) readFFmpegProgress(rd io.Reader, tempPath, outDir, segTemplate string, onDiag func(string)) {
+	scanner := bufio.NewScanner(rd)
+	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
+	kv := make(map[string]string)
+	var (
+		prevSize int64
+		prevTime time.Time
+		samples  []float64
+	)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			if onDiag != nil {
+				onDiag(line)
+			}
+			r.logf("debug", "ffmpeg: %s", line)
+			continue
+		}
+		k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+		if k != "total_size" && k != "out_time" && k != "progress" {
+			continue
+		}
+		kv[k] = v
+		if k != "progress" {
+			continue
+		}
+		var totalSize int64
+		if segTemplate != "" {
+			for _, f := range listSegmentFiles(outDir, segTemplate) {
+				if st, err := os.Stat(f); err == nil {
+					totalSize += st.Size()
+				}
+			}
+		} else if n, err := strconv.ParseInt(kv["total_size"], 10, 64); err == nil && n >= 0 {
+			totalSize = n
+		} else if tempPath != "" {
+			if st, err := os.Stat(tempPath); err == nil {
+				totalSize = st.Size()
+			}
+		}
+		outTimeStr := kv["out_time"]
+		outSec := parseOutTime(outTimeStr)
+		bitrateStr := "N/A"
+		if outSec > 0 {
+			bitrateStr = fmt.Sprintf("%.2f kbps", (float64(totalSize)*8)/outSec/1000.0)
+		}
+		now := time.Now()
+		speedStr := "N/A"
+		if !prevTime.IsZero() {
+			dt := now.Sub(prevTime).Seconds()
+			if dt > 0 {
+				diff := totalSize - prevSize
+				if diff < 0 {
+					diff = 0
+				}
+				samples = append(samples, float64(diff)/dt)
+				if len(samples) > 5 {
+					samples = samples[len(samples)-5:]
+				}
+				var sum float64
+				for _, s := range samples {
+					sum += s
+				}
+				speedStr = formatBytes(int64(sum/float64(len(samples)))) + "/s"
+			}
+		}
+		prevSize = totalSize
+		prevTime = now
+
+		if !r.opts.Quiet {
+			r.logMu.Lock()
+			fmt.Fprintf(r.out, "\r[REC] time=%s  size=%s  bitrate=%s  speed=%s    ", outTimeStr, formatBytes(totalSize), bitrateStr, speedStr)
+			r.logMu.Unlock()
+		}
+		clear(kv)
+	}
+}
+
+func parseOutTime(s string) float64 {
+	m := outTimePattern.FindStringSubmatch(s)
+	if len(m) != 5 {
+		return 0
+	}
+	h, _ := strconv.Atoi(m[1])
+	min, _ := strconv.Atoi(m[2])
+	sec, _ := strconv.Atoi(m[3])
+	frac, _ := strconv.ParseFloat("0."+m[4], 64)
+	return float64(h*3600+min*60+sec) + frac
+}
+
+func formatBytes(n int64) string {
+	if n <= 0 {
+		return "0 B"
+	}
+	units := []string{"B", "KB", "MB", "GB", "TB"}
+	val := float64(n)
+	i := 0
+	for val >= 1024 && i < len(units)-1 {
+		val /= 1024
+		i++
+	}
+	return fmt.Sprintf("%.2f %s", val, units[i])
+}
+
+func reconnectDelay(failures int) time.Duration {
+	if failures < 1 {
+		failures = 1
+	}
+	if failures > 5 {
+		failures = 5
+	}
+	d := ReconnectBaseDelay * time.Duration(1<<(failures-1))
+	if d > ReconnectMaxDelay {
+		return ReconnectMaxDelay
+	}
+	return d
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-ctx.Done():
+	}
+}
