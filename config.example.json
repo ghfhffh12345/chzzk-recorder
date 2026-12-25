@@ -24,5 +24,11 @@
     "args": [],
     "concurrency": 2,
     "timeout": "5m"
+  },
+  "merge": {
+    "enabled": false,
+    "format": "",
+    "delete_source": false,
+    "ffprobe": ""
   }
 }
