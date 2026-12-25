@@ -28,27 +28,72 @@ go build -o chzzk-recorder.exe ./cmd/chzzk-recorder
 | `-o`, `--output` | `.` | 저장 폴더 |
 | `-f`, `--format` | `ts` | 출력 형식 (`ts`, `mkv`, `webm`) |
 | `-q`, `--quality` | `best` | 화질 (`best`, `1080p60`, `720p60`, `480p`, `360p`, `144p` 등) |
-| `--split` | `0` | 지정한 분 단위로 파일 분할 (`0`이면 단일 파일) |
-| `--previous-hour`, `--lookback` | `0` | 가능한 경우 최근 최대 1시간(3600초) 과거 구간부터 녹화 |
+| `--split` | `0s` | 파일 분할 주기 (Go duration, 예: `10m`, `1h`; `0s`면 단일 파일, 1분 단위 정수배 필수) |
+| `--lookback` | `0s` | 가능한 경우 과거 구간부터 녹화 (Go duration, 예: `1h`, `30m`, 최대 1시간) |
 | `--wait` | `true` | 오프라인 대기 및 방송 종료 후 다음 방송 자동 대기 |
 | `--once` | `false` | 오프라인이거나 현재 방송 종료 시 바로 종료 |
-| `--poll-interval` | `60` | 오프라인 상태 확인 주기(초) |
-| `--duration` | `0` | 최대 녹화 시간 (예: `30s`, `10m`) |
+| `--poll-interval` | `60s` | 오프라인 상태 확인 주기 (Go duration, `0` 초과 필수) |
+| `--duration` | `0s` | 최대 녹화 시간 (Go duration, 예: `30s`, `10m`; `0s`면 무제한) |
 | `--threads` | `2` | LL-HLS 부분 조각 프리페치 동시성 (1–10) |
 | `--nid-aut`, `--nid-ses` | 환경 변수 | 성인/멤버십 방송용 네이버 쿠키 (`CHZZK_NID_AUT`, `CHZZK_NID_SES`) |
-| `--config` | `""` | 기존 Chzzk-Rekoda `config.json`에서 쿠키 불러오기 |
+| `--config` | `./config.json` | 설정 파일 경로 (`--config` 지정 시 `./config.json` 대체, `--config=""`면 자동 로드 비활성화) |
 | `--continuity-report` | `""` | URL·쿠키가 제외된 연속성·업로드 이벤트 JSONL 저장 경로 |
 | `--ffmpeg` | `PATH` | `ffmpeg` 실행 파일 경로 지정 |
-| `--rclone-dest` | `""` | 완료된 분할 청크를 업로드·삭제할 rclone 목적지 (`remote:path`, `--split >= 1` 필수) |
+| `--rclone-dest` | `""` | 완료된 분할 청크를 업로드·삭제할 rclone 목적지 (`remote:path`, `--split >= 1m` 필수) |
 | `--rclone` | `PATH` | `rclone` 실행 파일 경로 지정 |
 | `--rclone-config` | `""` | 선택적 `rclone.conf` 경로 (`--config` 전달) |
 | `--rclone-args` | `""` | 추가 `rclone` 플래그 (예: `"--bwlimit 10M --tpslimit 4"`) |
 | `--rclone-concurrency` | `2` | `rclone` 병렬 업로드 워커 수 |
-| `--rclone-timeout` | `5m` | 종료 시 잔여 업로드 대기 상한 (`0`이면 무제한, 대기 중 `Ctrl+C` 재입력 시 즉시 중단) |
-| `-v` | `false` | 상세 로그 출력 (URL 및 쿠키는 자동 마스킹) |
+| `--rclone-timeout` | `5m` | 종료 시 잔여 업로드 대기 상한 (`0s`이면 무제한, 대기 중 `Ctrl+C` 재입력 시 즉시 중단) |
+| `-v`, `--verbose` | `false` | 상세 로그 출력 (URL 및 쿠키는 자동 마스킹) |
+| `--quiet` | `false` | 진행률 및 설정 로드 안내 출력 숨김 (오류는 계속 출력) |
+
+### 설정 파일 (`config.json`)
+
+실행한 작업 디렉토리에 `config.json`이 있으면 별도 플래그 없이 자동으로 반영됩니다. [`config.example.json`](config.example.json)을 복사해 사용할 수 있으며, 모든 필드는 선택 사항입니다.
+
+- **우선순위**: `CLI 플래그` > `환경 변수 (CHZZK_NID_AUT, CHZZK_NID_SES)` > `config.json` > `내장 기본값` (쿠키는 `NID_AUT`/`NID_SES` 키별 독립 병합)
+- **`--config` 동작**: `--config <path>`를 지정하면 `./config.json` 대신 해당 파일만 읽습니다. `--config=""`로 지정하면 자동 로드를 건너뜁니다.
+- **알 수 없는 키**: 경고 없이 무시되므로 기존 Chzzk-Rekoda `config.json`(쿠키 등)과 호환됩니다.
+- **오류 처리**: JSON 문법 오류나 유효하지 않은 값은 즉시 오류 종료하며, 오류 메시지에는 원본 JSON이나 쿠키 값이 노출되지 않습니다.
+- **시간 값**: `split`, `lookback`, `poll_interval`, `duration`, `rclone.timeout`은 모두 Go duration 문자열(`"0s"`, `"30s"`, `"10m"`, `"1h"`)을 사용합니다.
+- **`rclone.args`**: 문자열 배열(`["--bwlimit", "10M"]`, argv로 직접 전달)과 단일 문자열(`"--bwlimit 10M --tpslimit 4"`)을 모두 허용합니다.
+- **상대 경로**: `output`, `rclone.config`, `continuity_report`는 `config.json`이 있는 디렉토리 기준으로 해석됩니다. `ffmpeg`, `rclone.path`는 경로 구분자가 포함된 상대 경로일 때만 같은 기준으로 해석되고, `"ffmpeg"`·`"rclone"` 같은 단순 이름은 `PATH`에서 탐색합니다.
+
+```json
+{
+  "output": ".",
+  "format": "ts",
+  "quality": "best",
+  "split": "0s",
+  "lookback": "0s",
+  "wait": true,
+  "once": false,
+  "poll_interval": "60s",
+  "threads": 2,
+  "duration": "0s",
+  "ffmpeg": "",
+  "continuity_report": "",
+  "verbose": false,
+  "quiet": false,
+  "cookies": {
+    "NID_AUT": "",
+    "NID_SES": ""
+  },
+  "rclone": {
+    "dest": "",
+    "path": "",
+    "config": "",
+    "args": [],
+    "concurrency": 2,
+    "timeout": "5m"
+  }
+}
+```
 
 ## 구조
 
+- `internal/config`: `config.json` 자동 탐색(`--config` 대체 및 `--config=""` 비활성화), Chzzk-Rekoda 호환 파싱(알 수 없는 키 무시), 비밀값 비노출 오류 포맷, Go duration·필드 검증, 설정 디렉토리 기준 상대 경로 해석
 - `internal/chzzk`: 라이브 URL/채널 ID 파싱, v3 `live-detail` API 클라이언트(쿠키는 `api.chzzk.naver.com/service/` HTTPS 요청에만 부착, 리디렉션 차단), HLS/LL-HLS/`p2pPath` 기반 과거 매니페스트 추출, 한국 CDN → Akamai 프로브 경로 생성 및 우선순위 정렬
 - `internal/hls`: 마스터·미디어(HLS/LL-HLS) M3U8 파서, 최고 화질/지정 화질 선택, AVC/HEVC 코덱 계열 검증
 - `internal/media`: MPEG-TS(188바이트 `0x47` 동기 바이트) 및 ISO-BMFF(fMP4) 박스 경계 무결성 검사기, AES-128-CBC 복호화

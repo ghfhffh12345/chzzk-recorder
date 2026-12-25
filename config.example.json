@@ -1,0 +1,28 @@
+{
+  "output": ".",
+  "format": "ts",
+  "quality": "best",
+  "split": "0s",
+  "lookback": "0s",
+  "wait": true,
+  "once": false,
+  "poll_interval": "60s",
+  "threads": 2,
+  "duration": "0s",
+  "ffmpeg": "",
+  "continuity_report": "",
+  "verbose": false,
+  "quiet": false,
+  "cookies": {
+    "NID_AUT": "",
+    "NID_SES": ""
+  },
+  "rclone": {
+    "dest": "",
+    "path": "",
+    "config": "",
+    "args": [],
+    "concurrency": 2,
+    "timeout": "5m"
+  }
+}

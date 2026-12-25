@@ -62,6 +62,7 @@ type Options struct {
 	RclonePath        string
 	RcloneConfig      string
 	RcloneArgs        string
+	RcloneArgsList    []string
 	RcloneConcurrency int
 	RcloneTimeout     time.Duration // 0 means unlimited wait during Drain; negative uses rclone.DefaultDrainTimeout.
 	RcloneRunner      rclone.Runner
@@ -163,14 +164,15 @@ func New(opts Options) (*Recorder, error) {
 	if dest := strings.TrimSpace(opts.RcloneDest); dest != "" {
 		if opts.SplitMinutes <= 0 {
 			_ = rep.Close()
-			return nil, errors.New("--rclone-dest requires --split >= 1")
+			return nil, errors.New("--rclone-dest requires --split >= 1m")
 		}
 		up, uerr := rclone.New(rclone.Config{
-			Dest:         dest,
-			RclonePath:   opts.RclonePath,
-			ConfigPath:   opts.RcloneConfig,
-			ExtraArgs:    opts.RcloneArgs,
-			Concurrency:  opts.RcloneConcurrency,
+			Dest:          dest,
+			RclonePath:    opts.RclonePath,
+			ConfigPath:    opts.RcloneConfig,
+			ExtraArgs:     opts.RcloneArgs,
+			ExtraArgsList: opts.RcloneArgsList,
+			Concurrency:   opts.RcloneConcurrency,
 			DrainTimeout: opts.RcloneTimeout,
 			Runner:       opts.RcloneRunner,
 			SkipProbe:    opts.RcloneSkipProbe,

@@ -264,3 +264,42 @@ func TestUploaderDrainTimeoutAndCancel(t *testing.T) {
 		t.Fatalf("expected abandoned timeout event, got %+v", events)
 	}
 }
+
+func TestExtraArgsListPassedVerbatim(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "chunk.ts")
+	if err := os.WriteFile(f, []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var gotArgs []string
+	u, err := New(Config{
+		Dest:          "remote:chzzk",
+		RclonePath:    "go",
+		SkipProbe:     true,
+		ExtraArgs:     "--ignored-when-list-set",
+		ExtraArgsList: []string{"--header", "X-Test: a b"},
+		Concurrency:   1,
+		Runner: func(_ context.Context, _ string, args []string) ([]byte, error) {
+			gotArgs = append([]string(nil), args...)
+			_ = os.Remove(f)
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	u.Enqueue(Task{LocalPath: f, RemoteFolder: "live (1)", LiveID: 1, Rendition: "1080p", Bytes: 4})
+	if abandoned := u.Drain(context.Background()); abandoned != 0 {
+		t.Fatalf("expected 0 abandoned, got %d", abandoned)
+	}
+	found := false
+	for i := 0; i+1 < len(gotArgs); i++ {
+		if gotArgs[i] == "--header" && gotArgs[i+1] == "X-Test: a b" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected verbatim ExtraArgsList in %v", gotArgs)
+	}
+}

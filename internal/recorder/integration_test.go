@@ -474,8 +474,8 @@ func TestRcloneRequiresSplit(t *testing.T) {
 		RcloneDest: "testremote:chzzk",
 		SplitMinutes: 0,
 	})
-	if err == nil || !strings.Contains(err.Error(), "--split") {
-		t.Fatalf("expected error requiring --split >= 1, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "--split >= 1m") {
+		t.Fatalf("expected error requiring --split >= 1m, got %v", err)
 	}
 }
 

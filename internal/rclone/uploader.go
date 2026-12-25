@@ -33,11 +33,12 @@ type Runner func(ctx context.Context, path string, args []string) ([]byte, error
 
 // Config configures an rclone Uploader.
 type Config struct {
-	Dest         string
-	RclonePath   string
-	ConfigPath   string
-	ExtraArgs    string
-	Concurrency  int
+	Dest          string
+	RclonePath    string
+	ConfigPath    string
+	ExtraArgs     string
+	ExtraArgsList []string // When non-empty, passed verbatim without shell/ParseArgs splitting.
+	Concurrency   int
 	DrainTimeout time.Duration // 0 means unlimited wait during Drain; negative uses DefaultDrainTimeout.
 	RetryBase    time.Duration
 	RetryMax     time.Duration
@@ -98,9 +99,14 @@ func New(cfg Config) (*Uploader, error) {
 		return nil, err
 	}
 
-	extraArgs, err := ParseArgs(cfg.ExtraArgs)
-	if err != nil {
-		return nil, fmt.Errorf("invalid --rclone-args: %w", err)
+	var extraArgs []string
+	if len(cfg.ExtraArgsList) > 0 {
+		extraArgs = slices.Clone(cfg.ExtraArgsList)
+	} else {
+		extraArgs, err = ParseArgs(cfg.ExtraArgs)
+		if err != nil {
+			return nil, fmt.Errorf("invalid --rclone-args: %w", err)
+		}
 	}
 
 	rclonePath := strings.TrimSpace(cfg.RclonePath)
