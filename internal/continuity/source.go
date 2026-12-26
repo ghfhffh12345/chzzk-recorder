@@ -437,6 +437,28 @@ func (s *sourceState) refreshAPI(ctx context.Context, force bool) error {
 	return nil
 }
 
+func manifestReadTimeout(m *Manifest, block bool, prev *hls.MediaPlaylist, reqTimeout time.Duration) time.Duration {
+	readTimeout := 5 * time.Second
+	if block && prev != nil {
+		target := prev.TargetDuration
+		if target <= 0 {
+			target = 2
+		}
+		readTimeout = time.Duration(3 * target * float64(time.Second))
+		if readTimeout < 5*time.Second {
+			readTimeout = 5 * time.Second
+		}
+		if readTimeout > 30*time.Second {
+			readTimeout = 30 * time.Second
+		}
+		return readTimeout
+	}
+	if m != nil && m.History && reqTimeout > readTimeout {
+		return reqTimeout
+	}
+	return readTimeout
+}
+
 func (s *sourceState) loadPlaylist(ctx context.Context, m *Manifest, force, blocking, refreshAuth bool) (*hls.MediaPlaylist, *Manifest, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -451,7 +473,7 @@ func (s *sourceState) loadPlaylist(ctx context.Context, m *Manifest, force, bloc
 
 	reqURL := m.URL
 	block := blocking && prev != nil && m.Mode == chzzk.ModeLLHLS && prev.CanBlockReload && !prev.IsEndlist
-	readTimeout := 5 * time.Second
+	readTimeout := manifestReadTimeout(m, block, prev, s.cfg.RequestTimeout)
 	if block {
 		u, err := url.Parse(reqURL)
 		if err == nil {
@@ -460,17 +482,6 @@ func (s *sourceState) loadPlaylist(ctx context.Context, m *Manifest, force, bloc
 			q.Set("_HLS_part", strconv.Itoa(len(prev.TrailingParts)))
 			u.RawQuery = q.Encode()
 			reqURL = u.String()
-		}
-		target := prev.TargetDuration
-		if target <= 0 {
-			target = 2
-		}
-		readTimeout = time.Duration(3*target*float64(time.Second))
-		if readTimeout < 5*time.Second {
-			readTimeout = 5 * time.Second
-		}
-		if readTimeout > 30*time.Second {
-			readTimeout = 30 * time.Second
 		}
 	}
 
@@ -684,22 +695,81 @@ func (s *sourceState) retainedCandidates(group string, buffered []LocatedSegment
 }
 
 func (s *sourceState) candidates(ctx context.Context, refresh bool, group string, buffered []LocatedSegment) ([]manifestPlaylist, error) {
+	out, _, _, err := s.collectCandidates(ctx, refresh, group, buffered, false)
+	return out, err
+}
+
+func (s *sourceState) lookbackCandidates(ctx context.Context, buffered []LocatedSegment) ([]manifestPlaylist, int, []string, error) {
+	return s.collectCandidates(ctx, false, "", buffered, true)
+}
+
+func (s *sourceState) collectCandidates(ctx context.Context, refresh bool, group string, buffered []LocatedSegment, skipUnvalidatedProbes bool) ([]manifestPlaylist, int, []string, error) {
 	if refresh && s.shouldRefresh(RecoveryRefreshInterval) {
 		if err := s.refreshAPI(ctx, true); errors.Is(err, ErrBroadcastChanged) {
-			return nil, err
+			return nil, 0, nil, err
 		}
 	}
-	var out []manifestPlaylist
-	seen := make(map[*Manifest]struct{})
-	for _, p := range s.getPaths() {
+	var (
+		out         []manifestPlaylist
+		histCount   int
+		histErrs    []string
+		histErrSeen = make(map[string]struct{})
+		seen        = make(map[*Manifest]struct{})
+		tried       = make(map[string]struct{})
+		pending     = s.getPaths()
+		refreshed   = false
+	)
+	for _, p := range pending {
+		if p.History && (group != "korean" || p.CDN != chzzk.CDNAkamai) && (group != "akamai" || p.CDN == chzzk.CDNAkamai) && !(skipUnvalidatedProbes && p.Probe) {
+			histCount++
+		}
+	}
+	recordHistErr := func(err error) {
+		label := formatLookbackErr(err)
+		if label == "" {
+			return
+		}
+		if _, dup := histErrSeen[label]; dup || len(histErrs) >= 8 {
+			return
+		}
+		histErrSeen[label] = struct{}{}
+		histErrs = append(histErrs, label)
+	}
+	for len(pending) > 0 && len(tried) < 32 {
+		p := pending[0]
+		pending = pending[1:]
 		if group == "korean" && p.CDN == chzzk.CDNAkamai {
 			continue
 		}
 		if group == "akamai" && p.CDN != chzzk.CDNAkamai {
 			continue
 		}
+		if skipUnvalidatedProbes && p.Probe {
+			continue
+		}
+		key := p.URL + "|" + strconv.FormatBool(p.History) + "|" + p.Mode
+		if _, ok := tried[key]; ok {
+			continue
+		}
+		tried[key] = struct{}{}
 		m, pl, err := s.resolvePath(ctx, p, refresh, true)
 		if err != nil {
+			if p.History {
+				recordHistErr(err)
+			}
+			if s.isChanged() {
+				return nil, histCount, histErrs, ErrBroadcastChanged
+			}
+			var fe *FailureError
+			if !refreshed && errors.As(err, &fe) && (fe.Status == http.StatusUnauthorized || fe.Status == http.StatusForbidden) && !s.isEnded() && !s.isChanged() {
+				refreshed = true
+				for _, cand := range s.getPaths() {
+					ck := cand.URL + "|" + strconv.FormatBool(cand.History) + "|" + cand.Mode
+					if _, ok := tried[ck]; !ok {
+						pending = append(pending, cand)
+					}
+				}
+			}
 			continue
 		}
 		if _, dup := seen[m]; dup {
@@ -718,7 +788,7 @@ func (s *sourceState) candidates(ctx context.Context, refresh bool, group string
 		out = append(out, manifestPlaylist{manifest: m, playlist: pl, segments: segs})
 	}
 	out = append(out, s.retainedCandidates(group, buffered)...)
-	return out, nil
+	return out, histCount, histErrs, nil
 }
 
 func (s *sourceState) alternatives(ctx context.Context, target LocatedSegment, refresh bool, group string, buffered []LocatedSegment) ([]LocatedSegment, error) {

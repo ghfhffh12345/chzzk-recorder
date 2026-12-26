@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -491,10 +492,13 @@ func (e *Engine) workerLoop(ctx context.Context, queueCh chan<- *queuedItem, set
 			} else if e.cfg.Lookback > 0 && len(segments) > 0 {
 				if latestEnd, ok := segments[len(segments)-1].End(); ok {
 					cutoff := latestEnd.Add(-e.cfg.Lookback)
-					cands, _ := e.source.candidates(ctx, false, "", e.bufferedSegments())
+					cands, histCount, histErrs, _ := e.source.lookbackCandidates(ctx, e.bufferedSegments())
 					hasHistory := false
 					var avail []LocatedSegment
 					for _, mp := range cands {
+						if mp.manifest.Probe && !mp.manifest.Validated {
+							continue
+						}
 						if mp.manifest.History {
 							for _, s := range mp.segments {
 								if s.Segment.HasDate {
@@ -510,14 +514,22 @@ func (e *Engine) workerLoop(ctx context.Context, queueCh chan<- *queuedItem, set
 						}
 					}
 					if hasHistory && len(avail) > 0 {
-						slices.SortFunc(avail, func(a, b LocatedSegment) int {
-							return a.Segment.Date.Compare(b.Segment.Date)
-						})
+						slices.SortFunc(avail, compareLookbackSegment)
 						segments = e.accessibleStart(ctx, avail, pl, manifest)
 					} else {
+						if !hasHistory {
+							if len(histErrs) > 0 {
+								e.source.logf("warn", "lookback history unavailable (configured=%d, %s); starting near live edge", histCount, strings.Join(histErrs, ", "))
+							} else {
+								e.source.logf("warn", "lookback history unavailable (configured=%d); starting near live edge", histCount)
+							}
+						} else {
+							e.source.logf("warn", "no history segments within requested lookback window; starting near live edge")
+						}
 						segments = liveEdge(segments, 3)
 					}
 				} else {
+					e.source.logf("warn", "live playlist lacks segment timestamps; starting near live edge")
 					segments = liveEdge(segments, 3)
 				}
 			} else if !pl.IsEndlist {
@@ -833,6 +845,72 @@ func (e *Engine) resumeSegments(ctx context.Context, setTerminal func(kind, reas
 	return nil, false
 }
 
+func compareLookbackSegment(a, b LocatedSegment) int {
+	if c := a.Segment.Date.Compare(b.Segment.Date); c != 0 {
+		return c
+	}
+	// Prefer non-probe, history, Korean CDN, then complete HLS segments on timestamp ties.
+	ap := a.Manifest.Probe && !a.Manifest.Validated
+	bp := b.Manifest.Probe && !b.Manifest.Validated
+	if ap != bp {
+		if ap {
+			return 1
+		}
+		return -1
+	}
+	if a.Manifest.History != b.Manifest.History {
+		if a.Manifest.History {
+			return -1
+		}
+		return 1
+	}
+	ac, _, am := SourcePath{CDN: a.Manifest.CDN, History: a.Manifest.History, Mode: a.Manifest.Mode}.Priority()
+	bc, _, bm := SourcePath{CDN: b.Manifest.CDN, History: b.Manifest.History, Mode: b.Manifest.Mode}.Priority()
+	if ac != bc {
+		return ac - bc
+	}
+	if am != bm {
+		return bm - am
+	}
+	return 0
+}
+
+func isTransientLookbackErr(err error) bool {
+	if err == nil || errors.Is(err, ErrStopped) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var fe *FailureError
+	if errors.As(err, &fe) {
+		if fe.Status == http.StatusTooManyRequests || fe.Status >= 500 {
+			return true
+		}
+		switch fe.Category {
+		case "timeout", "network", "connect", "truncated", "dns":
+			return true
+		}
+	}
+	return false
+}
+
+func formatLookbackErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	var fe *FailureError
+	if errors.As(err, &fe) {
+		if fe.Status > 0 {
+			return "http " + strconv.Itoa(fe.Status)
+		}
+		if fe.Message == "rendition mismatch" || fe.Message == "rendition unavailable" || fe.Message == "no complete segments" {
+			return fe.Message
+		}
+		if fe.Category != "" {
+			return fe.Category
+		}
+	}
+	return classifyErr(err)
+}
+
 func (e *Engine) accessibleStart(ctx context.Context, segments []LocatedSegment, ordinary *hls.MediaPlaylist, manifest *Manifest) []LocatedSegment {
 	seen := make(map[int64]struct{})
 	var ordered []LocatedSegment
@@ -845,12 +923,21 @@ func (e *Engine) accessibleStart(ctx context.Context, segments []LocatedSegment,
 		ordered = append(ordered, s)
 	}
 	deadline := time.Now().Add(30 * time.Second)
+	probeCtx, probeCancel := context.WithDeadline(ctx, deadline)
+	defer probeCancel()
 	low, high, found := 0, len(ordered)-1, -1
 	var foundDL *Download
+	var lastErr error
 	idx := 0
 	for low <= high && time.Now().Before(deadline) && ctx.Err() == nil {
 		target := ordered[idx]
-		dl, err := e.download(ctx, target, target, false)
+		dl, err := e.download(probeCtx, target, target, false)
+		if err != nil && isTransientLookbackErr(err) && time.Now().Before(deadline) && ctx.Err() == nil {
+			sleepCtx(probeCtx, 250*time.Millisecond)
+			if time.Now().Before(deadline) && ctx.Err() == nil {
+				dl, err = e.download(probeCtx, target, target, false)
+			}
+		}
 		if err == nil {
 			found = idx
 			foundDL = dl
@@ -859,6 +946,7 @@ func (e *Engine) accessibleStart(ctx context.Context, segments []LocatedSegment,
 			}
 			high = idx - 1
 		} else {
+			lastErr = err
 			var fe *FailureError
 			if !errors.As(err, &fe) || (fe.Status != http.StatusNotFound && fe.Status != http.StatusGone) {
 				break
@@ -872,6 +960,11 @@ func (e *Engine) accessibleStart(ctx context.Context, segments []LocatedSegment,
 		e.startDownload = foundDL
 		e.deliveryMu.Unlock()
 		return ordered[found:]
+	}
+	if lastErr != nil {
+		e.source.logf("warn", "lookback probe failed (%s); starting near live edge", formatLookbackErr(lastErr))
+	} else {
+		e.source.logf("warn", "no accessible history segments found; starting near live edge")
 	}
 	fallback := make([]LocatedSegment, len(ordinary.Segments))
 	for i, seg := range ordinary.Segments {
