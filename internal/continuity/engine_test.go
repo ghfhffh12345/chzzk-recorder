@@ -330,3 +330,218 @@ func TestEngineLookbackLogsRedactedWarningOnFallback(t *testing.T) {
 		t.Fatalf("lookback warning leaked URL or secret:\n%s", joined)
 	}
 }
+
+func TestEngineFetchConcurrencyCappedByThreads(t *testing.T) {
+	ts := makeDummyTSPacket()
+	base := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	const (
+		totalSegs  = 8
+		maxThreads = 2
+	)
+	var (
+		inFlight    atomic.Int32
+		maxInFlight atomic.Int32
+	)
+
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/live/1080p60/list.m3u8":
+			var b strings.Builder
+			b.WriteString("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n")
+			for i := range totalSegs {
+				fmt.Fprintf(&b, "#EXT-X-PROGRAM-DATE-TIME:%s\n", base.Add(time.Duration(i*2)*time.Second).Format(time.RFC3339Nano))
+				fmt.Fprintf(&b, "#EXTINF:2.000,\n%s/live/1080p60/seg%d.ts\n", srvURL, i)
+			}
+			b.WriteString("#EXT-X-ENDLIST\n")
+			_, _ = w.Write([]byte(b.String()))
+		default:
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(60 * time.Millisecond)
+			inFlight.Add(-1)
+			_, _ = w.Write(ts)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	var out bytes.Buffer
+	eng := NewEngine(Config{
+		LiveID:      300,
+		Rendition:   "1080p60",
+		InitialURL:  srv.URL + "/live/1080p60/list.m3u8",
+		InitialMode: chzzk.ModeHLS,
+		InitialCDN:  chzzk.CDNKorean,
+		Threads:     maxThreads,
+		Paths: []SourcePath{
+			{URL: srv.URL + "/live/1080p60/list.m3u8", Mode: chzzk.ModeHLS, CDN: chzzk.CDNKorean},
+		},
+	}, &out)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	res := eng.Run(ctx)
+
+	if res.SegmentsWritten != totalSegs {
+		t.Fatalf("expected %d segments written, got %d (res=%+v)", totalSegs, res.SegmentsWritten, res)
+	}
+	if got := maxInFlight.Load(); got > maxThreads {
+		t.Fatalf("expected max concurrent segment fetches <= %d, got %d", maxThreads, got)
+	}
+}
+
+func TestEngineHedgeDelayForLookbackLagging(t *testing.T) {
+	base := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	live := &Manifest{Mode: chzzk.ModeHLS, CDN: chzzk.CDNKorean, History: false}
+	live.setPlaylist(&hls.MediaPlaylist{
+		Segments: []hls.Segment{
+			{Date: base.Add(120 * time.Second), HasDate: true, Duration: 2},
+		},
+	}, time.Now())
+	hist := &Manifest{Mode: chzzk.ModeHLS, CDN: chzzk.CDNKorean, History: true}
+
+	eng := NewEngine(Config{
+		LiveID:      301,
+		Rendition:   "1080p60",
+		InitialURL:  "https://example.invalid/live.m3u8",
+		InitialMode: chzzk.ModeHLS,
+		InitialCDN:  chzzk.CDNKorean,
+	}, &bytes.Buffer{})
+	eng.source.setPrimary(live)
+
+	tests := []struct {
+		name    string
+		seg     LocatedSegment
+		wantLag bool
+		wantDel time.Duration
+	}{
+		{
+			name:    "live segment",
+			seg:     LocatedSegment{Manifest: live, Segment: hls.Segment{Date: base, HasDate: true, Duration: 2}},
+			wantLag: false,
+			wantDel: HedgeDelay,
+		},
+		{
+			name:    "lagging history segment",
+			seg:     LocatedSegment{Manifest: hist, Segment: hls.Segment{Date: base, HasDate: true, Duration: 2}},
+			wantLag: true,
+			wantDel: LookbackHedgeDelay,
+		},
+		{
+			name:    "history segment near live edge",
+			seg:     LocatedSegment{Manifest: hist, Segment: hls.Segment{Date: base.Add(100 * time.Second), HasDate: true, Duration: 2}},
+			wantLag: false,
+			wantDel: HedgeDelay,
+		},
+		{
+			name:    "history segment without primary playlist",
+			seg:     LocatedSegment{Manifest: hist, Segment: hls.Segment{HasDate: false, Duration: 2}},
+			wantLag: true,
+			wantDel: LookbackHedgeDelay,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := eng.isLookbackLagging(tc.seg); got != tc.wantLag {
+				t.Fatalf("isLookbackLagging() = %v, want %v", got, tc.wantLag)
+			}
+			if got := eng.hedgeDelayFor(tc.seg); got != tc.wantDel {
+				t.Fatalf("hedgeDelayFor() = %v, want %v", got, tc.wantDel)
+			}
+		})
+	}
+}
+
+func TestEngineLookbackSlowSegmentSkipsEarlyRecoveryAndCapture(t *testing.T) {
+	ts := makeDummyTSPacket()
+	base := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	const totalSegs = 32 // 64s total -> seg1 lags >30s behind live edge
+
+	var (
+		inSlowSeg           atomic.Bool
+		liveHitsWhileSlow   atomic.Int32
+		histSeg1Hits        atomic.Int32
+		recoveryStartedSeen atomic.Int32
+	)
+
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/live/1080p60/list.m3u8":
+			if inSlowSeg.Load() {
+				liveHitsWhileSlow.Add(1)
+			}
+			var b strings.Builder
+			b.WriteString("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:30\n")
+			for i := totalSegs - 2; i < totalSegs; i++ {
+				fmt.Fprintf(&b, "#EXT-X-PROGRAM-DATE-TIME:%s\n", base.Add(time.Duration(i*2)*time.Second).Format(time.RFC3339Nano))
+				fmt.Fprintf(&b, "#EXTINF:2.000,\n%s/live/1080p60/seg%d.ts\n", srvURL, i)
+			}
+			b.WriteString("#EXT-X-ENDLIST\n")
+			_, _ = w.Write([]byte(b.String()))
+		case "/hist/1080p60/list.m3u8":
+			var b strings.Builder
+			b.WriteString("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n")
+			for i := range totalSegs {
+				fmt.Fprintf(&b, "#EXT-X-PROGRAM-DATE-TIME:%s\n", base.Add(time.Duration(i*2)*time.Second).Format(time.RFC3339Nano))
+				fmt.Fprintf(&b, "#EXTINF:2.000,\n%s/hist/1080p60/seg%d.ts\n", srvURL, i)
+			}
+			_, _ = w.Write([]byte(b.String()))
+		case "/hist/1080p60/seg1.ts":
+			histSeg1Hits.Add(1)
+			inSlowSeg.Store(true)
+			time.Sleep(HedgeDelay + 300*time.Millisecond)
+			inSlowSeg.Store(false)
+			_, _ = w.Write(ts)
+		default:
+			_, _ = w.Write(ts)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	var out bytes.Buffer
+	eng := NewEngine(Config{
+		LiveID:      302,
+		Rendition:   "1080p60",
+		InitialURL:  srv.URL + "/live/1080p60/list.m3u8",
+		InitialMode: chzzk.ModeHLS,
+		InitialCDN:  chzzk.CDNKorean,
+		Lookback:    time.Hour,
+		Threads:     2,
+		BufferDir:   t.TempDir(),
+		Paths: []SourcePath{
+			{URL: srv.URL + "/live/1080p60/list.m3u8", Mode: chzzk.ModeHLS, CDN: chzzk.CDNKorean},
+			{URL: srv.URL + "/hist/1080p60/list.m3u8", History: true, Mode: chzzk.ModeHLS, CDN: chzzk.CDNKorean},
+		},
+		OnEvent: func(ev report.Event) {
+			if ev.Kind == "recovery_started" {
+				recoveryStartedSeen.Add(1)
+			}
+		},
+	}, &out)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	res := eng.Run(ctx)
+
+	if res.SegmentsWritten != totalSegs {
+		t.Fatalf("expected %d segments written, got %d (res=%+v)", totalSegs, res.SegmentsWritten, res)
+	}
+	if got := recoveryStartedSeen.Load(); got != 0 {
+		t.Fatalf("expected no recovery_started during 2.3s lookback segment, got %d", got)
+	}
+	if got := histSeg1Hits.Load(); got != 1 {
+		t.Fatalf("expected no duplicate hedge fetch for seg1, got %d hits", got)
+	}
+	if got := liveHitsWhileSlow.Load(); got != 0 {
+		t.Fatalf("expected no live playlist capture polls during lagging lookback, got %d", got)
+	}
+}

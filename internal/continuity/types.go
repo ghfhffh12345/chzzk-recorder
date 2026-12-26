@@ -17,6 +17,8 @@ import (
 
 const (
 	HedgeDelay              = 2 * time.Second
+	LookbackHedgeDelay      = 6 * time.Second
+	lookbackLagThreshold    = 30 * time.Second
 	HistoryBudget           = 2 * time.Second
 	RecoveryTimeout         = 90 * time.Second
 	APIRefreshInterval      = 30 * time.Second

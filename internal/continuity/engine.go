@@ -261,7 +261,9 @@ func (e *Engine) Run(ctx context.Context) Result {
 		e.wg.Wait()
 	}()
 
-	queueCh := make(chan *queuedItem, max(4, e.cfg.Threads*2))
+	queueCap := max(4, e.cfg.Threads*2)
+	queueCh := make(chan *queuedItem, queueCap)
+	fetchCh := make(chan *queuedItem, queueCap)
 	workerDone := make(chan struct{})
 	var terminalMu sync.Mutex
 	var terminalKind, terminalReason string
@@ -276,13 +278,37 @@ func (e *Engine) Run(ctx context.Context) Result {
 
 	e.prepareStandby(runCtx)
 
+	// Fixed-size FIFO fetch worker pool caps active primary segment downloads at cfg.Threads
+	// and avoids starting per-segment hedge timers while items sit queued.
+	for range e.cfg.Threads {
+		e.wg.Add(1)
+		go func() {
+			defer e.wg.Done()
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case item, ok := <-fetchCh:
+					if !ok {
+						return
+					}
+					dl, err := e.fetchWithBuffer(runCtx, item.seg)
+					item.result = dl
+					item.err = err
+					close(item.done)
+				}
+			}
+		}()
+	}
+
 	// Worker goroutine: polls playlist and queues ordered segments for fetching/delivery.
 	e.wg.Add(1)
 	go func() {
 		defer e.wg.Done()
 		defer close(workerDone)
 		defer close(queueCh)
-		e.workerLoop(runCtx, queueCh, setTerminal)
+		defer close(fetchCh)
+		e.workerLoop(runCtx, queueCh, fetchCh, setTerminal)
 	}()
 
 	// Writer loop (runs on caller goroutine).
@@ -294,6 +320,7 @@ func (e *Engine) Run(ctx context.Context) Result {
 			break
 		}
 		waitedAt := time.Now()
+		hedgeDelay := e.hedgeDelayFor(item.seg)
 		announced := false
 		var dl *Download
 		var fetchErr error
@@ -306,13 +333,15 @@ func (e *Engine) Run(ctx context.Context) Result {
 			case <-runCtx.Done():
 				break waitItem
 			case <-time.After(200 * time.Millisecond):
-				if !announced && time.Since(waitedAt) >= HedgeDelay {
+				if !announced && time.Since(waitedAt) >= hedgeDelay {
 					e.source.emit(report.Event{
 						Kind: "recovery_started",
 						At:   tsPtr(item.seg.Segment.Date, item.seg.Segment.HasDate),
 					})
 					e.source.setRecovering(true)
-					e.startCapture(runCtx, item.seg.Segment.Date)
+					if !e.isLookbackLagging(item.seg) {
+						e.startCapture(runCtx, item.seg.Segment.Date)
+					}
 					announced = true
 				}
 			}
@@ -381,7 +410,7 @@ func (e *Engine) getPrev() *LocatedSegment {
 	return &cp
 }
 
-func (e *Engine) workerLoop(ctx context.Context, queueCh chan<- *queuedItem, setTerminal func(kind, reason string)) {
+func (e *Engine) workerLoop(ctx context.Context, queueCh, fetchCh chan<- *queuedItem, setTerminal func(kind, reason string)) {
 	var (
 		last     *LocatedSegment
 		hasStart bool
@@ -417,7 +446,7 @@ func (e *Engine) workerLoop(ctx context.Context, queueCh chan<- *queuedItem, set
 			lastEnd, lastOK := last.End()
 			for _, saved := range e.bufferedSegments() {
 				if lastOK && saved.Segment.HasDate && !saved.Segment.Date.Before(lastEnd.Add(-TimeTolerance)) {
-					if !e.enqueue(ctx, queueCh, saved) {
+					if !e.enqueue(ctx, queueCh, fetchCh, saved) {
 						return
 					}
 					cp := saved
@@ -567,7 +596,7 @@ func (e *Engine) workerLoop(ctx context.Context, queueCh chan<- *queuedItem, set
 					continue
 				}
 			}
-			if !e.enqueue(ctx, queueCh, seg) {
+			if !e.enqueue(ctx, queueCh, fetchCh, seg) {
 				return
 			}
 			cp := seg
@@ -600,22 +629,43 @@ func (e *Engine) workerLoop(ctx context.Context, queueCh chan<- *queuedItem, set
 	}
 }
 
-func (e *Engine) enqueue(ctx context.Context, queueCh chan<- *queuedItem, seg LocatedSegment) bool {
+func (e *Engine) enqueue(ctx context.Context, queueCh, fetchCh chan<- *queuedItem, seg LocatedSegment) bool {
 	item := &queuedItem{seg: seg, done: make(chan struct{})}
-	e.wg.Add(1)
-	go func() {
-		defer e.wg.Done()
-		defer close(item.done)
-		dl, err := e.fetchWithBuffer(ctx, seg)
-		item.result = dl
-		item.err = err
-	}()
+	// Submit to fetchCh first so the writer can never dequeue an item not yet scheduled.
+	select {
+	case fetchCh <- item:
+	case <-ctx.Done():
+		return false
+	}
 	select {
 	case queueCh <- item:
 		return true
 	case <-ctx.Done():
 		return false
 	}
+}
+
+func (e *Engine) isLookbackLagging(seg LocatedSegment) bool {
+	if seg.Manifest == nil || !seg.Manifest.History {
+		return false
+	}
+	if seg.Segment.HasDate {
+		if primary := e.source.getPrimary(); primary != nil {
+			if ppl, _ := primary.getPlaylist(); ppl != nil && len(ppl.Segments) > 0 {
+				if latestEnd, ok := ppl.Segments[len(ppl.Segments)-1].End(); ok {
+					return latestEnd.Sub(seg.Segment.Date) > lookbackLagThreshold
+				}
+			}
+		}
+	}
+	return true
+}
+
+func (e *Engine) hedgeDelayFor(seg LocatedSegment) time.Duration {
+	if e.isLookbackLagging(seg) {
+		return LookbackHedgeDelay
+	}
+	return HedgeDelay
 }
 
 func liveEdge(segs []LocatedSegment, n int) []LocatedSegment {
@@ -1516,7 +1566,7 @@ func (e *Engine) fetch(ctx context.Context, target LocatedSegment) (*Download, e
 				refreshCh = e.triggerRefresh(ctx)
 				refreshNeeded = true
 			}
-		case <-time.After(HedgeDelay):
+		case <-time.After(e.hedgeDelayFor(target)):
 		case <-ctx.Done():
 			attemptCancel()
 			return nil, ErrStopped
@@ -1725,7 +1775,9 @@ func (e *Engine) writeSegment(ctx context.Context, cancel context.CancelFunc, ta
 				At:   tsPtr(prevEnd, prevOK),
 			})
 			e.source.setRecovering(true)
-			e.startCapture(ctx, prevEnd)
+			if !e.isLookbackLagging(target) {
+				e.startCapture(ctx, prevEnd)
+			}
 			deadline := e.source.recoveryLimit(time.Time{})
 			refresh := false
 			for ctx.Err() == nil {
