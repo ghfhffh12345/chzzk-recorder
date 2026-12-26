@@ -35,6 +35,7 @@ type File struct {
 	Threads          *int     `json:"threads"`
 	Duration         *string  `json:"duration"`
 	FFmpeg           *string  `json:"ffmpeg"`
+	Proxy            *string  `json:"proxy"`
 	ContinuityReport *string  `json:"continuity_report"`
 	Verbose          *bool    `json:"verbose"`
 	Quiet            *bool    `json:"quiet"`
@@ -234,6 +235,13 @@ func (f *File) Validate() error {
 		if trimmed := strings.TrimSpace(*f.Duration); trimmed != "" {
 			if _, err := ParseDuration("duration", trimmed); err != nil {
 				return err
+			}
+		}
+	}
+	if f.Proxy != nil {
+		if trimmed := strings.TrimSpace(*f.Proxy); trimmed != "" {
+			if _, err := chzzk.ParseProxyURL(trimmed); err != nil {
+				return fmt.Errorf("proxy: %w", err)
 			}
 		}
 	}

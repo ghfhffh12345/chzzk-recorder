@@ -363,6 +363,7 @@ func resolveOptions(args []string, getenv func(string) string, errOut io.Writer)
 		threads           = 2
 		ffmpegPath        string
 		ffprobePath       string
+		proxyRaw          string
 		mergeEnabled      bool
 		mergeFormat       string
 		deleteSource      bool
@@ -399,6 +400,7 @@ func resolveOptions(args []string, getenv func(string) string, errOut io.Writer)
 	fs.IntVar(&threads, "threads", threads, "LL-HLS part prefetch concurrency (1-10)")
 	fs.StringVar(&ffmpegPath, "ffmpeg", "", "Path to ffmpeg executable (defaults to PATH)")
 	fs.StringVar(&ffprobePath, "ffprobe", "", "Path to ffprobe executable (defaults to PATH)")
+	fs.StringVar(&proxyRaw, "proxy", "", "Proxy URL for HTTP/HLS requests (http, https, socks5, socks5h; empty string forces direct)")
 	fs.BoolVar(&mergeEnabled, "merge", false, "Normalize timestamps and merge broadcast files after recording ends")
 	fs.StringVar(&mergeFormat, "merge-format", "", "Output format for merged files: ts, mkv, mp4, webm (default: keep input)")
 	fs.BoolVar(&deleteSource, "delete-source", false, "Delete source files after ffprobe-verified merge (requires --merge)")
@@ -491,6 +493,9 @@ func resolveOptions(args []string, getenv func(string) string, errOut io.Writer)
 		if v := getenv("CHZZK_NID_SES"); v != "" {
 			cookies.NIDSes = v
 		}
+		if v := strings.TrimSpace(getenv("CHZZK_PROXY")); v != "" {
+			opts.Proxy = v
+		}
 	}
 
 	// Layer 4: explicitly specified CLI flags.
@@ -530,6 +535,16 @@ func resolveOptions(args []string, getenv func(string) string, errOut io.Writer)
 	}
 	if visited["ffmpeg"] {
 		opts.FFmpegPath = ffmpegPath
+	}
+	if visited["proxy"] {
+		trimmed := strings.TrimSpace(proxyRaw)
+		if trimmed == "" {
+			opts.Proxy = ""
+			opts.DisableProxy = true
+		} else {
+			opts.Proxy = trimmed
+			opts.DisableProxy = false
+		}
 	}
 	if visited["ffprobe"] {
 		opts.FFprobePath = ffprobePath
@@ -655,6 +670,11 @@ func applyConfig(opts *recorder.Options, cookies *chzzk.AuthCookies, cfg *config
 	if cfg.FFmpeg != nil {
 		opts.FFmpegPath = config.ResolveExecutable(cfg.BaseDir, *cfg.FFmpeg)
 	}
+	if cfg.Proxy != nil {
+		if trimmed := strings.TrimSpace(*cfg.Proxy); trimmed != "" {
+			opts.Proxy = trimmed
+		}
+	}
 	if cfg.ContinuityReport != nil {
 		opts.ReportPath = config.ResolvePath(cfg.BaseDir, *cfg.ContinuityReport)
 	}
@@ -738,6 +758,11 @@ func validateMergedOptions(opts *recorder.Options) error {
 	}
 	if opts.Duration < 0 {
 		return fmt.Errorf("duration must not be negative (got %s)", opts.Duration)
+	}
+	if !opts.DisableProxy && strings.TrimSpace(opts.Proxy) != "" {
+		if _, err := chzzk.ParseProxyURL(opts.Proxy); err != nil {
+			return fmt.Errorf("invalid proxy: %w", err)
+		}
 	}
 	if opts.Threads < 1 || opts.Threads > 10 {
 		return fmt.Errorf("threads must be between 1 and 10 (got %d)", opts.Threads)

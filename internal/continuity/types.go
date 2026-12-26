@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"chzzk-recorder/internal/buffer"
+	"chzzk-recorder/internal/chzzk"
 	"chzzk-recorder/internal/hls"
 	"chzzk-recorder/internal/report"
 )
@@ -207,6 +208,7 @@ type Config struct {
 	Resume            *ResumeState
 	Threads           int
 	RequestTimeout    time.Duration
+	Proxy             chzzk.ProxyConfig
 	BufferDir         string
 	Provider          func(ctx context.Context) (*Snapshot, error)
 	OnEvent           func(ev report.Event)

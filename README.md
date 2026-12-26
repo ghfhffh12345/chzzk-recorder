@@ -61,6 +61,9 @@
 # 가능한 경우 방송 30분 전 구간부터 녹화 시작
 .\chzzk-recorder.exe --lookback 30m "https://chzzk.naver.com/live/<채널ID>"
 
+# 해외에서 SOCKS5/HTTP 프록시를 통해 API·플레이리스트·미디어 요청 우회
+.\chzzk-recorder.exe --proxy "socks5://user:pass@127.0.0.1:1080" "https://chzzk.naver.com/live/<채널ID>"
+
 # 방송 종료 후 무손실 MP4로 자동 병합하고 검증 후 원본 삭제
 .\chzzk-recorder.exe --merge --merge-format mp4 --delete-source "https://chzzk.naver.com/live/<채널ID>"
 
@@ -115,6 +118,7 @@
 | 옵션 | 기본값 | 설명 |
 | --- | --- | --- |
 | `--nid-aut`, `--nid-ses` | 환경 변수 | 성인·멤버십 방송용 네이버 쿠키 (`CHZZK_NID_AUT`, `CHZZK_NID_SES`) |
+| `--proxy` | 환경 변수 | API·플레이리스트·미디어 요청용 프록시 URL (`http`, `https`, `socks5`, `socks5h`, `user:pass` 지원; `socks5://`도 원격 DNS 해석). `CHZZK_PROXY` → `config.json` `proxy` → `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` 순 폴백, 명시적 `--proxy=""`는 직접 연결 강제 |
 | `--config` | `./config.json` | 설정 파일 경로 (지정 시 `./config.json` 대체, `--config=""`면 자동 로드 끔) |
 | `--ffmpeg` | `PATH` | `ffmpeg` 실행 파일 경로 지정 |
 | `--continuity-report` | `""` | URL·쿠키가 제외된 연속성·업로드·병합 이벤트 JSONL 저장 경로 |
@@ -126,7 +130,7 @@
 
 매번 옵션을 입력하기 번거롭다면 [`config.example.json`](config.example.json)을 `config.json`으로 복사해 실행 폴더에 두세요. 모든 항목은 선택 사항입니다.
 
-- **우선순위**: `CLI 옵션` > `환경 변수 (CHZZK_NID_AUT, CHZZK_NID_SES)` > `config.json` > `기본값` (쿠키는 `NID_AUT`/`NID_SES`를 따로 병합합니다.)
+- **우선순위**: `CLI 옵션` > `환경 변수 (CHZZK_NID_AUT, CHZZK_NID_SES, CHZZK_PROXY)` > `config.json` > `기본값` (쿠키는 `NID_AUT`/`NID_SES`를 따로 병합합니다. `config.json`의 `"proxy": ""`와 빈 `CHZZK_PROXY`는 미설정으로 취급해 표준 프록시 환경변수 폴백을 허용하며, 명시적 `--proxy`/`CHZZK_PROXY`/`config.json` `proxy` 지정 시에는 `NO_PROXY`를 무시합니다.)
 - **`--config` 사용법**: `--config <경로>`로 다른 파일을 지정할 수 있고, `--config=""`로 주면 현재 폴더의 `config.json` 자동 로드를 건너뜁니다.
 - **기존 설정 호환**: 알 수 없는 키는 경고 없이 무시하므로 기존 Chzzk-Rekoda `config.json`을 그대로 옮겨 쓸 수 있습니다.
 - **상대 경로 기준**: `output`, `rclone.config`, `continuity_report`는 `config.json`이 있는 폴더 기준으로 해석됩니다. `ffmpeg`, `merge.ffprobe`, `rclone.path`는 경로 구분자가 포함된 상대 경로일 때만 같은 기준으로 해석되며, `"ffmpeg"` 같은 단순 이름은 `PATH`에서 찾습니다.
@@ -146,6 +150,7 @@
   "threads": 2,
   "duration": "0s",
   "ffmpeg": "",
+  "proxy": "",
   "continuity_report": "",
   "verbose": false,
   "quiet": false,
@@ -202,6 +207,8 @@
 
 ## 자주 묻는 질문
 
+- **해외에서 `--lookback`이나 지역제한 방송이 안 돼요.**
+  `--proxy` 옵션, `CHZZK_PROXY` 환경 변수, 또는 `config.json`의 `"proxy"`에 한국 프록시(`http://`, `https://`, `socks5://`, `socks5h://`, 인증 포함 가능)를 설정하세요. `chzzk-recorder`의 API·플레이리스트·미디어 요청만 프록시를 거치며 `rclone` 업로드는 영향을 받지 않습니다. 프록시 연결이 실패해도 직접 연결로 우회하지 않고 에러·재시도로만 동작합니다.
 - **성인·멤버십 방송이 녹화되지 않아요.**
   네이버 로그인 쿠키(`NID_AUT`, `NID_SES`)를 환경 변수(`CHZZK_NID_AUT`, `CHZZK_NID_SES`), `config.json`, 또는 `--nid-aut`/`--nid-ses` 옵션으로 설정하세요. 쿠키는 치지직 API(`api.chzzk.naver.com/service/`) 요청에만 전송되며 CDN 요청이나 로그에는 노출되지 않습니다.
 - **`--merge`와 `--rclone-dest`를 함께 쓰면 어떻게 되나요?**

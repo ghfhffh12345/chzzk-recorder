@@ -39,7 +39,7 @@ const (
 var (
 	liveURLPattern   = regexp.MustCompile(`^https?://chzzk\.naver\.com/live/([A-Za-z0-9_-]{1,128})(?:$|[/?#])`)
 	channelIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
-	urlRedactPattern = regexp.MustCompile(`https?://[^\s"']+`)
+	urlRedactPattern = regexp.MustCompile(`(?i)(?:https?|socks5h?)://[^\s"']+`)
 	cookieRedactPat  = regexp.MustCompile(`(?i)\b(NID_AUT|NID_SES)\b["']?\s*[:=][^\s;"',]*`)
 
 	knownKoreanOrigins = map[string]struct{}{
@@ -360,7 +360,8 @@ type Client struct {
 func NewClient(cookies AuthCookies) *Client {
 	return &Client{
 		httpClient: &http.Client{
-			Timeout: 10 * time.Second,
+			Timeout:   10 * time.Second,
+			Transport: NewDefaultTransport(ProxyConfig{}),
 			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -368,6 +369,11 @@ func NewClient(cookies AuthCookies) *Client {
 		cookies: cookies.Sanitized(),
 		baseURL: LiveDetailURL,
 	}
+}
+
+// SetProxy configures proxy routing for CHZZK API requests.
+func (c *Client) SetProxy(proxy ProxyConfig) {
+	c.httpClient.Transport = NewDefaultTransport(proxy)
 }
 
 // SetBaseURL overrides the live-detail URL format (for tests).

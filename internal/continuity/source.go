@@ -100,7 +100,7 @@ type sourceState struct {
 
 func newSourceState(cfg Config) *sourceState {
 	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
+		Proxy: cfg.Proxy.Func(),
 		DialContext: (&net.Dialer{
 			Timeout:   5 * time.Second,
 			KeepAlive: 30 * time.Second,

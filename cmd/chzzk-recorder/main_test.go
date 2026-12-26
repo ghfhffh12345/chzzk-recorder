@@ -233,6 +233,84 @@ func TestRemovedFlagsAndValidationErrors(t *testing.T) {
 	if _, _, code, err := resolveOptions([]string{"--merge", "--merge-format", "avi", testChannelID}, nil, &stderr); err == nil || code != 1 {
 		t.Fatalf("expected error for invalid --merge-format, got code=%d err=%v", code, err)
 	}
+	// merge subcommand rejects --proxy.
+	if _, _, code, err := resolveMergeOptions([]string{"--config=", "--proxy", "http://127.0.0.1:8080", "sample.ts"}, &stderr); err == nil || code != 2 {
+		t.Fatalf("expected exit 2 for merge --proxy, got code=%d err=%v", code, err)
+	}
+}
+
+func TestProxyPrecedenceAndEmptySemantics(t *testing.T) {
+	chdirTemp(t)
+	var stderr bytes.Buffer
+
+	// config.json "" leaves env fallback enabled (DisableProxy=false, Proxy="").
+	if err := os.WriteFile("config.json", []byte(`{"proxy":""}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts, _, code, err := resolveOptions([]string{testChannelID}, nil, &stderr)
+	if err != nil || code != 0 || opts.Proxy != "" || opts.DisableProxy {
+		t.Fatalf("expected empty config proxy to stay unset, got proxy=%q disable=%v code=%d err=%v", opts.Proxy, opts.DisableProxy, code, err)
+	}
+
+	// config.json proxy is used when CHZZK_PROXY is empty or unset.
+	if err := os.WriteFile("config.json", []byte(`{"proxy":"socks5://cfg:1080"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts, _, code, err = resolveOptions([]string{testChannelID}, func(k string) string {
+		if k == "CHZZK_PROXY" {
+			return "   "
+		}
+		return ""
+	}, &stderr)
+	if err != nil || code != 0 || opts.Proxy != "socks5://cfg:1080" || opts.DisableProxy {
+		t.Fatalf("expected config proxy when CHZZK_PROXY blank, got proxy=%q disable=%v code=%d err=%v", opts.Proxy, opts.DisableProxy, code, err)
+	}
+
+	// CHZZK_PROXY overrides config.json proxy.
+	opts, _, code, err = resolveOptions([]string{testChannelID}, func(k string) string {
+		if k == "CHZZK_PROXY" {
+			return "http://env:8080"
+		}
+		return ""
+	}, &stderr)
+	if err != nil || code != 0 || opts.Proxy != "http://env:8080" || opts.DisableProxy {
+		t.Fatalf("expected CHZZK_PROXY override, got proxy=%q disable=%v code=%d err=%v", opts.Proxy, opts.DisableProxy, code, err)
+	}
+
+	// CLI --proxy overrides CHZZK_PROXY and config.json proxy.
+	opts, _, code, err = resolveOptions([]string{"--proxy", "socks5h://cli:1081", testChannelID}, func(k string) string {
+		if k == "CHZZK_PROXY" {
+			return "http://env:8080"
+		}
+		return ""
+	}, &stderr)
+	if err != nil || code != 0 || opts.Proxy != "socks5h://cli:1081" || opts.DisableProxy {
+		t.Fatalf("expected CLI --proxy override, got proxy=%q disable=%v code=%d err=%v", opts.Proxy, opts.DisableProxy, code, err)
+	}
+
+	// Explicit --proxy="" forces direct mode (DisableProxy=true), overriding CHZZK_PROXY and config.json.
+	opts, _, code, err = resolveOptions([]string{"--proxy=", testChannelID}, func(k string) string {
+		if k == "CHZZK_PROXY" {
+			return "http://env:8080"
+		}
+		return ""
+	}, &stderr)
+	if err != nil || code != 0 || opts.Proxy != "" || !opts.DisableProxy {
+		t.Fatalf("expected --proxy=\"\" to force direct, got proxy=%q disable=%v code=%d err=%v", opts.Proxy, opts.DisableProxy, code, err)
+	}
+
+	// Invalid --proxy and CHZZK_PROXY fail with exit 1 and redact credentials.
+	if _, _, code, err := resolveOptions([]string{"--proxy", "socks4://u:supersecret@bad:1080", testChannelID}, nil, &stderr); err == nil || code != 1 || strings.Contains(err.Error(), "supersecret") {
+		t.Fatalf("expected redacted exit 1 for invalid --proxy, got code=%d err=%v", code, err)
+	}
+	if _, _, code, err := resolveOptions([]string{"--config=", testChannelID}, func(k string) string {
+		if k == "CHZZK_PROXY" {
+			return "badhost:8080"
+		}
+		return ""
+	}, &stderr); err == nil || code != 1 {
+		t.Fatalf("expected exit 1 for invalid CHZZK_PROXY, got code=%d err=%v", code, err)
+	}
 }
 
 func TestMergeConfigAndSubcommandOptions(t *testing.T) {

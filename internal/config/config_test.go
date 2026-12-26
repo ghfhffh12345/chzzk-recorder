@@ -25,6 +25,7 @@ func TestLoadFullConfigAndUnknownKeys(t *testing.T) {
 		"threads": 4,
 		"duration": "2h",
 		"ffmpeg": "bin/ffmpeg.exe",
+		"proxy": "socks5://user:pass@127.0.0.1:1080",
 		"continuity_report": "logs/report.jsonl",
 		"verbose": true,
 		"quiet": false,
@@ -61,6 +62,9 @@ func TestLoadFullConfigAndUnknownKeys(t *testing.T) {
 	}
 	if *cfg.Format != "mkv" || *cfg.Split != "30m" || *cfg.Lookback != "1h" {
 		t.Fatalf("unexpected core values: %+v", cfg)
+	}
+	if cfg.Proxy == nil || *cfg.Proxy != "socks5://user:pass@127.0.0.1:1080" {
+		t.Fatalf("unexpected proxy: %v", cfg.Proxy)
 	}
 	if *cfg.Wait != false || *cfg.Once != true || *cfg.Threads != 4 {
 		t.Fatalf("unexpected bool/int values: %+v", cfg)
@@ -130,6 +134,9 @@ func TestLoadErrorsDoNotLeakSecrets(t *testing.T) {
 		{"concurrency_zero", `{"rclone":{"concurrency":0}}`, "at least 1"},
 		{"timeout_negative", `{"rclone":{"timeout":"-1m"}}`, "must not be negative"},
 		{"bad_merge_format", `{"merge":{"format":"avi"}}`, "unsupported merge format"},
+		{"bad_proxy_scheme", `{"proxy":"socks4://user:supersecret@host:1080"}`, "unsupported proxy scheme"},
+		{"bad_proxy_no_scheme", `{"proxy":"127.0.0.1:8080"}`, "must include scheme"},
+		{"bad_proxy_type", `{"proxy":123}`, `field "proxy"`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

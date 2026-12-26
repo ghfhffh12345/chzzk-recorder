@@ -51,6 +51,8 @@ type Options struct {
 	PollInterval   time.Duration
 	Threads        int
 	FFmpegPath     string
+	Proxy          string
+	DisableProxy   bool
 	Cookies        chzzk.AuthCookies
 	ReportPath     string
 	Duration       time.Duration
@@ -93,6 +95,7 @@ type Recorder struct {
 	opts     Options
 	api      *chzzk.Client
 	cdnHTTP  *http.Client
+	proxyCfg chzzk.ProxyConfig
 	reporter *report.Writer
 	uploader *rclone.Uploader
 	out      io.Writer
@@ -166,7 +169,20 @@ func New(opts Options) (*Recorder, error) {
 		opts.FFmpegPath = p
 	}
 
+	proxyCfg, err := chzzk.ResolveProxyConfig(opts.Proxy, opts.DisableProxy)
+	if err != nil {
+		return nil, err
+	}
+	if err := proxyCfg.ValidateEnv(); err != nil {
+		return nil, err
+	}
+	activeProxy, err := proxyCfg.ResolveForURL("https://api.chzzk.naver.com/")
+	if err != nil {
+		return nil, err
+	}
+
 	api := chzzk.NewClient(opts.Cookies)
+	api.SetProxy(proxyCfg)
 	if opts.APIBaseURL != "" {
 		api.SetBaseURL(opts.APIBaseURL)
 	}
@@ -183,7 +199,11 @@ func New(opts Options) (*Recorder, error) {
 	r := &Recorder{
 		opts:     opts,
 		api:      api,
-		cdnHTTP:  &http.Client{Timeout: 10 * time.Second},
+		cdnHTTP: &http.Client{
+			Timeout:   10 * time.Second,
+			Transport: chzzk.NewDefaultTransport(proxyCfg),
+		},
+		proxyCfg: proxyCfg,
 		reporter: rep,
 		out:      opts.Out,
 	}
@@ -215,6 +235,9 @@ func New(opts Options) (*Recorder, error) {
 			return nil, uerr
 		}
 		r.uploader = up
+	}
+	if activeProxy != nil {
+		r.logf("info", "proxy enabled: %s", chzzk.RedactProxyURL(activeProxy))
 	}
 
 	return r, nil
@@ -1047,6 +1070,7 @@ func (r *Recorder) recordAttempt(
 		Lookback:          lookback,
 		Resume:            resume,
 		Threads:           r.opts.Threads,
+		Proxy:             r.proxyCfg,
 		BufferDir:         bufDir,
 		Provider: func(pctx context.Context) (*continuity.Snapshot, error) {
 			d, derr := r.api.GetLiveDetail(pctx, r.opts.ChannelID)
