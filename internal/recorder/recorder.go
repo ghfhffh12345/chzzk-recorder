@@ -840,6 +840,21 @@ func (r *Recorder) recordAttempt(
 		}
 	}
 
+	var lastSegListErr string
+	readSegList := func() []string {
+		files, rerr := parseSegmentListFiles(segListPath, r.opts.OutputDir)
+		if rerr != nil {
+			msg := strings.ReplaceAll(chzzk.Redact(rerr.Error()), segListPath, "[segment-list]")
+			if msg != lastSegListErr {
+				lastSegListErr = msg
+				r.logf("warn", "failed to read segment list: %s", msg)
+			}
+			return nil
+		}
+		lastSegListErr = ""
+		return files
+	}
+
 	if segListPath != "" && r.uploader != nil && !r.opts.MergeEnabled {
 		segWatchCtx, segWatchEnd = context.WithCancel(context.Background())
 		segWatchWG.Add(1)
@@ -852,7 +867,7 @@ func (r *Recorder) recordAttempt(
 				case <-segWatchCtx.Done():
 					return
 				case <-ticker.C:
-					for _, f := range readSegmentListFiles(segListPath, r.opts.OutputDir) {
+					for _, f := range readSegList() {
 						processCompletedSegment(f)
 					}
 				}
@@ -975,7 +990,7 @@ func (r *Recorder) recordAttempt(
 
 	if splitSeconds > 0 && segTemplate != "" {
 		if segListPath != "" {
-			for _, f := range readSegmentListFiles(segListPath, r.opts.OutputDir) {
+			for _, f := range readSegList() {
 				processCompletedSegment(f)
 			}
 		}
@@ -1164,20 +1179,28 @@ func (s *segmentSizeTracker) Total() int64 {
 }
 
 func readSegmentListFiles(listPath, outDir string) []string {
+	paths, _ := parseSegmentListFiles(listPath, outDir)
+	return paths
+}
+
+func parseSegmentListFiles(listPath, outDir string) ([]string, error) {
 	data, err := os.ReadFile(listPath)
-	if err != nil || len(data) == 0 {
-		return nil
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 0 {
+		return nil, nil
 	}
 	// Only parse newline-terminated records so partially written trailing lines are skipped.
 	lastNL := strings.LastIndexByte(string(data), '\n')
 	if lastNL < 0 {
-		return nil
+		return nil, nil
 	}
 	r := csv.NewReader(strings.NewReader(string(data[:lastNL+1])))
 	r.FieldsPerRecord = -1
 	rows, err := r.ReadAll()
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	paths := make([]string, 0, len(rows))
 	for _, row := range rows {
@@ -1194,7 +1217,7 @@ func readSegmentListFiles(listPath, outDir string) []string {
 			paths = append(paths, filepath.Clean(filepath.Join(outDir, name)))
 		}
 	}
-	return paths
+	return paths, nil
 }
 
 func (r *Recorder) readFFmpegProgress(rd io.Reader, tempPath, outDir, segTemplate string, segSizes *segmentSizeTracker, onDiag func(string)) {

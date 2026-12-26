@@ -467,6 +467,38 @@ func TestReadSegmentListFiles(t *testing.T) {
 	}
 }
 
+func TestParseSegmentListFilesReportsErrors(t *testing.T) {
+	dir := t.TempDir()
+
+	if _, err := parseSegmentListFiles(filepath.Join(dir, "missing.csv"), dir); err == nil {
+		t.Fatalf("expected error for missing segment list file")
+	}
+
+	emptyPath := filepath.Join(dir, "empty.csv")
+	if err := os.WriteFile(emptyPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if paths, err := parseSegmentListFiles(emptyPath, dir); err != nil || len(paths) != 0 {
+		t.Fatalf("empty file: got paths=%v err=%v, want nil, nil", paths, err)
+	}
+
+	partialPath := filepath.Join(dir, "partial.csv")
+	if err := os.WriteFile(partialPath, []byte("chunk1.ts,0.0"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if paths, err := parseSegmentListFiles(partialPath, dir); err != nil || len(paths) != 0 {
+		t.Fatalf("unterminated line: got paths=%v err=%v, want nil, nil", paths, err)
+	}
+
+	badCSVPath := filepath.Join(dir, "bad.csv")
+	if err := os.WriteFile(badCSVPath, []byte("\"unclosed.ts,0.0,1.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseSegmentListFiles(badCSVPath, dir); err == nil {
+		t.Fatalf("expected CSV parse error for malformed segment list")
+	}
+}
+
 func TestRcloneAllowsSplitZero(t *testing.T) {
 	rcloneBin, err := exec.LookPath("rclone")
 	if err != nil {
