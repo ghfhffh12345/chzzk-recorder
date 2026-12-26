@@ -187,6 +187,7 @@ jobs:
         with:
           pattern: chzzk-recorder_*
           merge-multiple: true
+          skip-decompress: true
           path: dist
 
       - name: Generate checksums and verify assets
