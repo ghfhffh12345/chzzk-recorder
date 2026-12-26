@@ -102,6 +102,10 @@ type Recorder struct {
 	logMu    sync.Mutex
 	progMu   sync.Mutex
 	lastProg Progress
+
+	folderMu        sync.Mutex
+	activeFolderKey string
+	inactiveDirs    map[string]string
 }
 
 // New validates options and initializes a Recorder.
@@ -202,6 +206,9 @@ func New(opts Options) (*Recorder, error) {
 			OnLog: func(level, msg string) {
 				r.logf(level, "%s", msg)
 			},
+			OnUploaded: func(localPath string) {
+				r.tryRemoveInactiveDir(filepath.Dir(localPath))
+			},
 		})
 		if uerr != nil {
 			_ = rep.Close()
@@ -217,9 +224,12 @@ func New(opts Options) (*Recorder, error) {
 // Returns the number of abandoned (un-uploaded) files.
 func (r *Recorder) Drain(ctx context.Context) int {
 	if r.uploader == nil {
+		r.pruneInactiveDirs()
 		return 0
 	}
-	return r.uploader.Drain(ctx)
+	abandoned := r.uploader.Drain(ctx)
+	r.pruneInactiveDirs()
+	return abandoned
 }
 
 // Close drains any remaining uploads and releases optional report resources.
@@ -227,6 +237,7 @@ func (r *Recorder) Close() error {
 	if r.uploader != nil {
 		r.uploader.Drain(context.Background())
 	}
+	r.pruneInactiveDirs()
 	return r.reporter.Close()
 }
 
@@ -261,12 +272,105 @@ func (r *Recorder) logf(level, format string, args ...any) {
 	r.logMu.Unlock()
 }
 
+func (r *Recorder) effectiveSplitSeconds() int {
+	if r.splitSecondsOverride > 0 {
+		return r.splitSecondsOverride
+	}
+	return r.opts.SplitMinutes * 60
+}
+
+func dirKey(p string) string {
+	clean := filepath.Clean(p)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(clean)
+	}
+	return clean
+}
+
+func (r *Recorder) setActiveSplitDir(dir string) {
+	if dir == "" {
+		return
+	}
+	clean := filepath.Clean(dir)
+	key := dirKey(clean)
+	if key == dirKey(r.opts.OutputDir) {
+		return
+	}
+	r.folderMu.Lock()
+	r.activeFolderKey = key
+	delete(r.inactiveDirs, key)
+	r.folderMu.Unlock()
+}
+
+func (r *Recorder) markSplitDirInactive(dir string) {
+	if dir == "" {
+		return
+	}
+	clean := filepath.Clean(dir)
+	key := dirKey(clean)
+	if key == dirKey(r.opts.OutputDir) {
+		return
+	}
+	r.folderMu.Lock()
+	if r.activeFolderKey == key {
+		r.activeFolderKey = ""
+	}
+	if r.inactiveDirs == nil {
+		r.inactiveDirs = make(map[string]string)
+	}
+	r.inactiveDirs[key] = clean
+	r.folderMu.Unlock()
+	r.tryRemoveInactiveDir(clean)
+}
+
+func (r *Recorder) tryRemoveInactiveDir(dir string) {
+	if dir == "" {
+		return
+	}
+	key := dirKey(dir)
+	r.folderMu.Lock()
+	if r.activeFolderKey == key {
+		r.folderMu.Unlock()
+		return
+	}
+	target, ok := r.inactiveDirs[key]
+	r.folderMu.Unlock()
+	if !ok {
+		return
+	}
+	err := os.Remove(target)
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		r.folderMu.Lock()
+		delete(r.inactiveDirs, key)
+		r.folderMu.Unlock()
+		if err == nil {
+			r.logf("debug", "removed empty folder: %s", target)
+		}
+	}
+}
+
+func (r *Recorder) pruneInactiveDirs() {
+	r.folderMu.Lock()
+	dirs := make([]string, 0, len(r.inactiveDirs))
+	for key, dir := range r.inactiveDirs {
+		if key == r.activeFolderKey {
+			continue
+		}
+		dirs = append(dirs, dir)
+	}
+	r.folderMu.Unlock()
+	for _, dir := range dirs {
+		r.tryRemoveInactiveDir(dir)
+	}
+}
+
 type liveBatch struct {
 	liveID       int64
 	channelName  string
 	liveTitle    string
 	rendition    string
 	remoteFolder string
+	splitDir     string
 	files        []string
 	seen         map[string]struct{}
 }
@@ -292,7 +396,13 @@ func (b *liveBatch) addFiles(paths []string) {
 }
 
 func (r *Recorder) finalizeBatch(ctx context.Context, b *liveBatch) {
-	if b == nil || !r.opts.MergeEnabled || len(b.files) == 0 {
+	if b == nil {
+		return
+	}
+	if b.splitDir != "" {
+		defer r.markSplitDirInactive(b.splitDir)
+	}
+	if !r.opts.MergeEnabled || len(b.files) == 0 {
 		return
 	}
 	outputs, err := merge.Run(ctx, merge.Group{
@@ -377,10 +487,10 @@ func (r *Recorder) RunWithPostContext(ctx, postCtx context.Context) error {
 		resume        *continuity.ResumeState
 		lookbackUsed  bool
 		failures      int
-		bufDir        string
-		bufLiveID     int64
-		remoteFolders = make(map[int64]string)
-		activeBatch   *liveBatch
+		bufDir           string
+		bufLiveID        int64
+		broadcastFolders = make(map[int64]string)
+		activeBatch      *liveBatch
 	)
 	defer func() {
 		if activeBatch != nil {
@@ -477,14 +587,14 @@ func (r *Recorder) RunWithPostContext(ctx, postCtx context.Context) error {
 			lookbackUsed = false
 			failures = 0
 		}
-		remoteFolder := remoteFolders[detail.LiveID]
-		if r.uploader != nil && remoteFolder == "" {
+		broadcastFolder := broadcastFolders[detail.LiveID]
+		if broadcastFolder == "" {
 			folderTS := detail.OpenTime
 			if folderTS.IsZero() {
 				folderTS = time.Now()
 			}
-			remoteFolder = FormatRemoteFolder(folderTS, detail.LiveID, detail.ChannelName, r.opts.ChannelID, detail.LiveTitle)
-			remoteFolders[detail.LiveID] = remoteFolder
+			broadcastFolder = FormatRemoteFolder(folderTS, detail.LiveID, detail.ChannelName, r.opts.ChannelID, detail.LiveTitle)
+			broadcastFolders[detail.LiveID] = broadcastFolder
 		}
 
 		sel, err := r.resolveInitialVariant(ctx, detail, resume)
@@ -522,19 +632,29 @@ func (r *Recorder) RunWithPostContext(ctx, postCtx context.Context) error {
 			lookback = r.opts.Lookback
 		}
 
+		splitDir := ""
+		if r.effectiveSplitSeconds() > 0 {
+			splitDir = filepath.Join(r.opts.OutputDir, broadcastFolder)
+		}
 		if activeBatch == nil {
 			activeBatch = &liveBatch{
 				liveID:       detail.LiveID,
 				channelName:  detail.ChannelName,
 				liveTitle:    detail.LiveTitle,
 				rendition:    sel.Rendition,
-				remoteFolder: remoteFolder,
+				remoteFolder: broadcastFolder,
+				splitDir:     splitDir,
 			}
-		} else if activeBatch.rendition == "" {
-			activeBatch.rendition = sel.Rendition
+		} else {
+			if activeBatch.rendition == "" {
+				activeBatch.rendition = sel.Rendition
+			}
+			if activeBatch.splitDir == "" && splitDir != "" {
+				activeBatch.splitDir = splitDir
+			}
 		}
 
-		res, produced, attemptErr := r.recordAttempt(ctx, detail, sel, resume, lookback, bufDir, remoteFolder)
+		res, produced, attemptErr := r.recordAttempt(ctx, detail, sel, resume, lookback, bufDir, broadcastFolder)
 		lookbackUsed = true
 		activeBatch.addFiles(produced)
 		if attemptErr != nil && ctx.Err() == nil {
@@ -711,14 +831,12 @@ func (r *Recorder) recordAttempt(
 	safeTime := startTime.Format("2006-01-02 15_04_05")
 	baseName := fmt.Sprintf("[%s] %s %s", safeTime, channelName, liveTitle)
 
-	splitSeconds := r.opts.SplitMinutes * 60
-	if r.splitSecondsOverride > 0 {
-		splitSeconds = r.splitSecondsOverride
-	}
+	splitSeconds := r.effectiveSplitSeconds()
 	var (
 		tempPath       string
 		finalPath      string
 		outputPath     string
+		segDir         string
 		segTemplate    string
 		segListPath    string
 		reservedPath   string
@@ -727,11 +845,16 @@ func (r *Recorder) recordAttempt(
 		err            error
 	)
 	if splitSeconds > 0 {
-		outputPath, segTemplate, titleShortened, err = ReserveSegmentTemplate(r.opts.OutputDir, baseName, r.opts.Format)
+		segDir = filepath.Join(r.opts.OutputDir, remoteFolder)
+		if err := os.MkdirAll(segDir, 0o755); err != nil {
+			return continuity.Result{}, nil, fmt.Errorf("create segment directory: %w", err)
+		}
+		r.setActiveSplitDir(segDir)
+		outputPath, segTemplate, titleShortened, err = ReserveSegmentTemplate(segDir, baseName, r.opts.Format)
 		if err != nil {
 			return continuity.Result{}, nil, err
 		}
-		reservedPath = filepath.Join(r.opts.OutputDir, segmentFilename(segTemplate, 1))
+		reservedPath = filepath.Join(segDir, segmentFilename(segTemplate, 1))
 		if r.uploader != nil && !r.opts.MergeEnabled {
 			tf, terr := os.CreateTemp("", "chzzk-seglist-*.csv")
 			if terr == nil {
@@ -775,7 +898,11 @@ func (r *Recorder) recordAttempt(
 		return continuity.Result{}, nil, fmt.Errorf("start ffmpeg: %w", err)
 	}
 
-	r.logf("info", "recording %s [%s] (%s/%s) -> %s", detail.ChannelName, sel.Rendition, sel.CDN, sel.Mode, filepath.Base(outputPath))
+	outputLabel := filepath.Base(outputPath)
+	if segDir != "" {
+		outputLabel = filepath.Join(remoteFolder, outputLabel)
+	}
+	r.logf("info", "recording %s [%s] (%s/%s) -> %s", detail.ChannelName, sel.Rendition, sel.CDN, sel.Mode, outputLabel)
 	if detail.LiveTitle != "" {
 		r.logf("info", "title: %s", detail.LiveTitle)
 	}
@@ -842,7 +969,7 @@ func (r *Recorder) recordAttempt(
 
 	var lastSegListErr string
 	readSegList := func() []string {
-		files, rerr := parseSegmentListFiles(segListPath, r.opts.OutputDir)
+		files, rerr := parseSegmentListFiles(segListPath, segDir)
 		if rerr != nil {
 			msg := strings.ReplaceAll(chzzk.Redact(rerr.Error()), segListPath, "[segment-list]")
 			if msg != lastSegListErr {
@@ -891,7 +1018,11 @@ func (r *Recorder) recordAttempt(
 	stderrWG.Add(1)
 	go func() {
 		defer stderrWG.Done()
-		r.readFFmpegProgress(stderr, tempPath, r.opts.OutputDir, segTemplate, segSizes, recordFFDiag)
+		progressDir := r.opts.OutputDir
+		if segDir != "" {
+			progressDir = segDir
+		}
+		r.readFFmpegProgress(stderr, tempPath, progressDir, segTemplate, segSizes, recordFFDiag)
 	}()
 
 	paths := make([]continuity.SourcePath, len(detail.SourcePaths))
@@ -994,7 +1125,7 @@ func (r *Recorder) recordAttempt(
 				processCompletedSegment(f)
 			}
 		}
-		for _, f := range listSegmentFiles(r.opts.OutputDir, segTemplate) {
+		for _, f := range listSegmentFiles(segDir, segTemplate) {
 			processCompletedSegment(f)
 		}
 		enqueuedMu.Lock()

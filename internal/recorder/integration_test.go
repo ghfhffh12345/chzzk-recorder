@@ -895,14 +895,14 @@ func TestEndToEndRcloneSegmentUploadAndDelete(t *testing.T) {
 	}
 	_ = rec.Close()
 
-	// Local output directory must have no leftover .ts or .txt files.
+	// Local output directory must have no leftover .ts, .txt, or empty broadcast folder.
 	localEntries, err := os.ReadDir(outDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, e := range localEntries {
-		if strings.HasSuffix(e.Name(), ".ts") || strings.HasSuffix(e.Name(), ".txt") {
-			t.Fatalf("expected uploaded local file deleted, still found: %s", e.Name())
+		if strings.HasSuffix(e.Name(), ".ts") || strings.HasSuffix(e.Name(), ".txt") || e.IsDir() {
+			t.Fatalf("expected uploaded local files and empty broadcast folder deleted, still found: %s", e.Name())
 		}
 	}
 
@@ -1146,4 +1146,244 @@ func TestEndToEndEndlistDoesNotRerecordWhenAPILagsOpen(t *testing.T) {
 	if !strings.Contains(repStr, `"live_id":500`) || !strings.Contains(repStr, `"live_id":501`) || strings.Count(repStr, `"reason":"broadcast_ended"`) != 2 {
 		t.Fatalf("expected broadcast_ended boundary events for both 500 and 501:\n%s", repStr)
 	}
+}
+
+func TestEndToEndLocalSplitFolderAndAutoMerge(t *testing.T) {
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		t.Skip("ffprobe not available")
+	}
+
+	hlsDir := t.TempDir()
+	initData, segFiles := generateTestFMP4HLS(t, hlsDir)
+	segBytes := make(map[string][]byte)
+	for _, name := range segFiles {
+		b, rerr := os.ReadFile(filepath.Join(hlsDir, name))
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		segBytes[name] = b
+	}
+
+	setupServer := func(liveID int64, title string, discontinuity bool) *httptest.Server {
+		var srvURL string
+		mux := http.NewServeMux()
+		mux.HandleFunc("/service/v3/channels/splitchan/live-detail", func(w http.ResponseWriter, r *http.Request) {
+			pb := fmt.Sprintf(`{"media":[{"mediaId":"HLS","protocol":"HLS","path":"%s/master.m3u8"}]}`, srvURL)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 200,
+				"content": map[string]any{
+					"status":           "OPEN",
+					"liveId":           liveID,
+					"openDate":         "2026-12-25 18:05:06",
+					"liveTitle":        title,
+					"channel":          map[string]string{"channelName": "테스터"},
+					"livePlaybackJson": pb,
+				},
+			})
+		})
+		mux.HandleFunc("/master.m3u8", func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360,FRAME-RATE=30.000,CODECS=\"avc1.64001f,mp4a.40.2\"\n%s/360p/index.m3u8\n", srvURL)
+		})
+		mux.HandleFunc("/360p/index.m3u8", func(w http.ResponseWriter, r *http.Request) {
+			baseTime := time.Date(2026, 12, 25, 9, 5, 6, 0, time.UTC)
+			var b strings.Builder
+			b.WriteString("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n")
+			fmt.Fprintf(&b, "#EXT-X-MAP:URI=\"%s/360p/init.mp4\"\n", srvURL)
+			for i, name := range segFiles {
+				if discontinuity && i == 2 {
+					b.WriteString("#EXT-X-DISCONTINUITY\n")
+				}
+				fmt.Fprintf(&b, "#EXT-X-PROGRAM-DATE-TIME:%s\n", baseTime.Add(time.Duration(i)*time.Second).Format(time.RFC3339Nano))
+				fmt.Fprintf(&b, "#EXTINF:1.000,\n%s/360p/%s\n", srvURL, name)
+			}
+			b.WriteString("#EXT-X-ENDLIST\n")
+			_, _ = w.Write([]byte(b.String()))
+		})
+		mux.HandleFunc("/360p/init.mp4", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(initData) })
+		mux.HandleFunc("/360p/", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(segBytes[filepath.Base(r.URL.Path)])
+		})
+		srv := httptest.NewServer(mux)
+		srvURL = srv.URL
+		return srv
+	}
+
+	t.Run("without_rclone_or_merge_uses_shared_broadcast_folder", func(t *testing.T) {
+		longTitle := strings.Repeat("로컬폴더테스트_", 20)
+		srv := setupServer(555, longTitle, true)
+		defer srv.Close()
+
+		outDir := t.TempDir()
+		rec, err := New(Options{
+			ChannelID:    "splitchan",
+			OutputDir:    outDir,
+			Format:       "ts",
+			Quality:      "best",
+			SplitMinutes: 1,
+			Once:         true,
+			Duration:     6 * time.Second,
+			APIBaseURL:   srv.URL + "/service/v3/channels/%s/live-detail",
+			Quiet:        true,
+			Out:          os.Stderr,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec.splitSecondsOverride = 1
+		if err := rec.Run(context.Background()); err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		_ = rec.Close()
+
+		entries, err := os.ReadDir(outDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var dirs []os.DirEntry
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".ts") || strings.HasSuffix(e.Name(), ".txt") {
+				t.Fatalf("unexpected chunk/sidecar in output root: %s", e.Name())
+			}
+			if e.IsDir() {
+				dirs = append(dirs, e)
+			}
+		}
+		if len(dirs) != 1 {
+			t.Fatalf("expected exactly 1 broadcast folder in output root, got %d (%v)", len(dirs), entries)
+		}
+		folderName := dirs[0].Name()
+		wantFolder := FormatRemoteFolder(
+			time.Date(2026, 12, 25, 18, 5, 6, 0, time.FixedZone("KST", 9*3600)),
+			555, "테스터", "splitchan", longTitle,
+		)
+		if folderName != wantFolder {
+			t.Fatalf("folder=%q want %q", folderName, wantFolder)
+		}
+		subEntries, err := os.ReadDir(filepath.Join(outDir, folderName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tsCount, txtCount := 0, 0
+		for _, e := range subEntries {
+			if strings.HasSuffix(e.Name(), ".ts") {
+				tsCount++
+			}
+			if strings.HasSuffix(e.Name(), ".txt") {
+				data, rerr := os.ReadFile(filepath.Join(outDir, folderName, e.Name()))
+				if rerr == nil && string(data) == longTitle {
+					txtCount++
+				}
+			}
+		}
+		if tsCount < 2 || txtCount != tsCount {
+			t.Fatalf("expected >=2 .ts chunks and matching .txt sidecars in broadcast folder, got ts=%d txt=%d", tsCount, txtCount)
+		}
+	})
+
+	t.Run("auto_merge_keep_source_writes_root_and_keeps_chunks_in_folder", func(t *testing.T) {
+		srv := setupServer(556, "Auto Merge Keep", false)
+		defer srv.Close()
+
+		outDir := t.TempDir()
+		rec, err := New(Options{
+			ChannelID:         "splitchan",
+			OutputDir:         outDir,
+			Format:            "ts",
+			Quality:           "best",
+			SplitMinutes:      1,
+			Once:              true,
+			Duration:          6 * time.Second,
+			APIBaseURL:        srv.URL + "/service/v3/channels/%s/live-detail",
+			Quiet:             true,
+			Out:               os.Stderr,
+			MergeEnabled:      true,
+			MergeDeleteSource: false,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec.splitSecondsOverride = 1
+		if err := rec.Run(context.Background()); err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		_ = rec.Close()
+
+		entries, err := os.ReadDir(outDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rootTS := 0
+		var subDirs []string
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".ts") {
+				rootTS++
+			}
+			if e.IsDir() {
+				subDirs = append(subDirs, e.Name())
+			}
+		}
+		if rootTS != 1 {
+			t.Fatalf("expected 1 merged .ts in output root, got %d (%v)", rootTS, entries)
+		}
+		if len(subDirs) != 1 {
+			t.Fatalf("expected 1 broadcast folder kept, got %v", subDirs)
+		}
+		subEntries, _ := os.ReadDir(filepath.Join(outDir, subDirs[0]))
+		chunkTS := 0
+		for _, e := range subEntries {
+			if strings.HasSuffix(e.Name(), ".ts") {
+				chunkTS++
+			}
+		}
+		if chunkTS < 2 {
+			t.Fatalf("expected >=2 source chunks kept inside broadcast folder, got %d", chunkTS)
+		}
+	})
+
+	t.Run("auto_merge_delete_source_writes_root_and_removes_empty_folder", func(t *testing.T) {
+		srv := setupServer(557, "Auto Merge Clean", false)
+		defer srv.Close()
+
+		outDir := t.TempDir()
+		rec, err := New(Options{
+			ChannelID:         "splitchan",
+			OutputDir:         outDir,
+			Format:            "ts",
+			Quality:           "best",
+			SplitMinutes:      1,
+			Once:              true,
+			Duration:          6 * time.Second,
+			APIBaseURL:        srv.URL + "/service/v3/channels/%s/live-detail",
+			Quiet:             true,
+			Out:               os.Stderr,
+			MergeEnabled:      true,
+			MergeDeleteSource: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec.splitSecondsOverride = 1
+		if err := rec.Run(context.Background()); err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		_ = rec.Close()
+
+		entries, err := os.ReadDir(outDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rootTS := 0
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".ts") {
+				rootTS++
+			}
+			if e.IsDir() {
+				t.Fatalf("expected empty broadcast folder removed after --delete-source, still found: %s", e.Name())
+			}
+		}
+		if rootTS != 1 {
+			t.Fatalf("expected 1 merged .ts in output root, got %d (%v)", rootTS, entries)
+		}
+	})
 }

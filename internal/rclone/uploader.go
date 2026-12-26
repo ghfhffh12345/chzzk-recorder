@@ -44,6 +44,7 @@ type Config struct {
 	RetryMax     time.Duration
 	OnEvent      func(report.Event)
 	OnLog        func(level, msg string)
+	OnUploaded   func(localPath string)
 	Runner       Runner
 	SkipProbe    bool // skip listremotes check (tests only)
 }
@@ -74,6 +75,7 @@ type Uploader struct {
 	retryMax     time.Duration
 	onEvent      func(report.Event)
 	onLog        func(level, msg string)
+	onUploaded   func(localPath string)
 	runner       Runner
 
 	baseCtx    context.Context
@@ -172,6 +174,7 @@ func New(cfg Config) (*Uploader, error) {
 		retryMax:     retryMax,
 		onEvent:      cfg.OnEvent,
 		onLog:        cfg.OnLog,
+		onUploaded:   cfg.OnUploaded,
 		runner:       runner,
 		baseCtx:      baseCtx,
 		baseCancel:   baseCancel,
@@ -570,6 +573,9 @@ func (u *Uploader) runTask(task *Task) {
 	if st.Size() == 0 {
 		_ = os.Remove(task.LocalPath)
 		u.logf("warn", "empty file discarded before upload: %s", task.RemoteName)
+		if u.onUploaded != nil {
+			u.onUploaded(task.LocalPath)
+		}
 		return
 	}
 	task.Bytes = st.Size()
@@ -589,6 +595,9 @@ func (u *Uploader) runTask(task *Task) {
 			Bytes:     int64Ptr(task.Bytes),
 			Attempt:   intPtr(task.Attempts),
 		})
+		if u.onUploaded != nil {
+			u.onUploaded(task.LocalPath)
+		}
 		return
 	}
 

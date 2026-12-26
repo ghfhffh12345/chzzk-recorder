@@ -497,3 +497,183 @@ func TestMergeShiftedMKVConcatHasNoGap(t *testing.T) {
 		t.Fatalf("expected shifted MKV->MP4 duration ~4s without gap, got %+v", mp4Outs)
 	}
 }
+
+func TestDiscoverGroupsBroadcastSubdirs(t *testing.T) {
+	parent := t.TempDir()
+	mustWrite := func(rel, content string) string {
+		p := filepath.Join(parent, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	b1 := "[2026-12-26 14_30_00] 채널 테스트 (123)"
+	mustWrite(filepath.Join(b1, "[2026-12-26 14_30_00] 채널 테스트_002.ts"), "x")
+	mustWrite(filepath.Join(b1, "[2026-12-26 15_00_00] 채널 테스트_001.ts"), "x")
+	mustWrite(filepath.Join(b1, "[2026-12-26 14_30_00] 채널 테스트_001.ts"), "x")
+	mustWrite(filepath.Join(b1, "[2026-12-26 15_00_00] 채널 테스트_002.ts"), "x")
+	// Nested grandchild broadcast folder must be ignored (1-level only).
+	mustWrite(filepath.Join(b1, "[2026-12-26 16_00_00] 중첩 (999)", "[2026-12-26 16_00_00] 중첩_001.ts"), "x")
+
+	// Mixed extensions inside one broadcast folder stay separate per extension.
+	b2 := "[2026-12-26 18_00_00] 혼합 (456)"
+	mustWrite(filepath.Join(b2, "[2026-12-26 18_00_00] 혼합_001.ts"), "x")
+	mustWrite(filepath.Join(b2, "[2026-12-26 18_30_00] 혼합_001.mkv"), "x")
+
+	// Unrelated subfolder and empty broadcast subfolder are ignored.
+	mustWrite(filepath.Join("misc", "unrelated.ts"), "x")
+	if err := os.MkdirAll(filepath.Join(parent, "[2026-12-26 19_00_00] 빈폴더 (789)"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Top-level file remains discovered alongside subfolders.
+	mustWrite("[2026-12-26 20_00_00] 단일.ts", "x")
+
+	groups, err := DiscoverGroups([]string{parent}, DiscoverOptions{}, nil)
+	if err != nil {
+		t.Fatalf("DiscoverGroups parent failed: %v", err)
+	}
+	if len(groups) != 4 {
+		t.Fatalf("expected 4 groups (b1 ts, b2 ts, b2 mkv, top-level single), got %d: %+v", len(groups), groups)
+	}
+	g0 := groups[0]
+	if g0.BaseName != "[2026-12-26 14_30_00] 채널 테스트" || len(g0.Files) != 4 {
+		t.Fatalf("unexpected b1 group: %+v", g0)
+	}
+	if !samePath(g0.OutputDir, parent) || !samePath(g0.SourceDir, filepath.Join(parent, b1)) {
+		t.Fatalf("unexpected b1 dirs: OutputDir=%q SourceDir=%q", g0.OutputDir, g0.SourceDir)
+	}
+	wantOrder := []string{
+		"[2026-12-26 14_30_00] 채널 테스트_001.ts",
+		"[2026-12-26 14_30_00] 채널 테스트_002.ts",
+		"[2026-12-26 15_00_00] 채널 테스트_001.ts",
+		"[2026-12-26 15_00_00] 채널 테스트_002.ts",
+	}
+	for i, want := range wantOrder {
+		if filepath.Base(g0.Files[i]) != want {
+			t.Fatalf("b1 file[%d]=%q want %q", i, filepath.Base(g0.Files[i]), want)
+		}
+	}
+
+	// Directly passing the broadcast subfolder merges reconnect prefixes into 1 group and outputs inside it.
+	b1Path := filepath.Join(parent, b1)
+	direct, err := DiscoverGroups([]string{b1Path}, DiscoverOptions{}, nil)
+	if err != nil {
+		t.Fatalf("DiscoverGroups direct broadcast subdir failed: %v", err)
+	}
+	if len(direct) != 1 || len(direct[0].Files) != 4 {
+		t.Fatalf("expected 1 group with 4 files, got %+v", direct)
+	}
+	if direct[0].OutputDir != "" || !samePath(direct[0].SourceDir, b1Path) {
+		t.Fatalf("unexpected direct subdir dirs: OutputDir=%q SourceDir=%q", direct[0].OutputDir, direct[0].SourceDir)
+	}
+}
+
+func TestMergeBroadcastSubdirOutputAndEmptyCleanup(t *testing.T) {
+	ffmpeg, ffprobe := requireMediaTools(t)
+
+	t.Run("parent_dir_outputs_to_parent_and_removes_empty_subdir", func(t *testing.T) {
+		parent := t.TempDir()
+		sub := filepath.Join(parent, "[2026-12-26 14_30_00] ch test (123)")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		seg1 := filepath.Join(sub, "[2026-12-26 14_30_00] ch test_001.ts")
+		seg2 := filepath.Join(sub, "[2026-12-26 15_00_00] ch test_001.ts")
+		genSyntheticTS(t, ffmpeg, seg1, "320x180", "2", "")
+		genSyntheticTS(t, ffmpeg, seg2, "320x180", "2", "")
+		_ = os.WriteFile(filepath.Join(sub, "[2026-12-26 14_30_00] ch test_001.txt"), []byte("원본 제목"), 0o644)
+		_ = os.WriteFile(filepath.Join(sub, "[2026-12-26 15_00_00] ch test_001.txt"), []byte("원본 제목"), 0o644)
+
+		groups, err := DiscoverGroups([]string{parent}, DiscoverOptions{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(groups) != 1 {
+			t.Fatalf("expected 1 group, got %d", len(groups))
+		}
+		outs, err := Run(context.Background(), groups[0], Options{
+			FFmpegPath:   ffmpeg,
+			FFprobePath:  ffprobe,
+			DeleteSource: true,
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		wantOut := filepath.Join(parent, "[2026-12-26 14_30_00] ch test.ts")
+		if len(outs) != 1 || !samePath(outs[0].Path, wantOut) {
+			t.Fatalf("output=%+v want %q", outs, wantOut)
+		}
+		if math.Abs(outs[0].Duration-4.0) > 1.5 {
+			t.Fatalf("expected duration ~4s, got %.2fs", outs[0].Duration)
+		}
+		if _, serr := os.Stat(filepath.Join(parent, "[2026-12-26 14_30_00] ch test.txt")); serr != nil {
+			t.Fatalf("expected merged sidecar in parent dir: %v", serr)
+		}
+		if _, serr := os.Stat(sub); !os.IsNotExist(serr) {
+			t.Fatalf("expected empty broadcast subdir removed, stat err=%v", serr)
+		}
+	})
+
+	t.Run("non_empty_subdir_kept_when_extra_file_exists", func(t *testing.T) {
+		parent := t.TempDir()
+		sub := filepath.Join(parent, "[2026-12-26 14_30_00] ch keep (124)")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		seg1 := filepath.Join(sub, "[2026-12-26 14_30_00] ch keep_001.ts")
+		genSyntheticTS(t, ffmpeg, seg1, "320x180", "2", "")
+		extra := filepath.Join(sub, "keep.txt")
+		_ = os.WriteFile(extra, []byte("keep"), 0o644)
+
+		groups, err := DiscoverGroups([]string{parent}, DiscoverOptions{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Run(context.Background(), groups[0], Options{
+			FFmpegPath:   ffmpeg,
+			FFprobePath:  ffprobe,
+			DeleteSource: true,
+		}); err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if _, serr := os.Stat(extra); serr != nil {
+			t.Fatalf("expected extra file kept: %v", serr)
+		}
+		if _, serr := os.Stat(sub); serr != nil {
+			t.Fatalf("expected non-empty subdir kept: %v", serr)
+		}
+	})
+
+	t.Run("direct_subdir_outputs_inside_subdir", func(t *testing.T) {
+		parent := t.TempDir()
+		sub := filepath.Join(parent, "[2026-12-26 14_30_00] ch direct (125)")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		seg1 := filepath.Join(sub, "[2026-12-26 14_30_00] ch direct_001.ts")
+		seg2 := filepath.Join(sub, "[2026-12-26 14_35_00] ch direct_001.ts")
+		genSyntheticTS(t, ffmpeg, seg1, "320x180", "2", "")
+		genSyntheticTS(t, ffmpeg, seg2, "320x180", "2", "")
+
+		groups, err := DiscoverGroups([]string{sub}, DiscoverOptions{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		outs, err := Run(context.Background(), groups[0], Options{
+			FFmpegPath:  ffmpeg,
+			FFprobePath: ffprobe,
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		wantOut := filepath.Join(sub, "[2026-12-26 14_30_00] ch direct.ts")
+		if len(outs) != 1 || !samePath(outs[0].Path, wantOut) {
+			t.Fatalf("output=%+v want %q", outs, wantOut)
+		}
+	})
+}

@@ -497,6 +497,9 @@ func Run(ctx context.Context, group Group, opts Options) ([]OutputFile, error) {
 
 		outDir := strings.TrimSpace(opts.OutputDir)
 		if outDir == "" {
+			outDir = strings.TrimSpace(group.OutputDir)
+		}
+		if outDir == "" {
 			outDir = filepath.Dir(runPaths[0])
 		}
 		if err := os.MkdirAll(outDir, 0o755); err != nil {
@@ -871,6 +874,12 @@ func Run(ctx context.Context, group Group, opts Options) ([]OutputFile, error) {
 			if rmErr := os.Remove(cs.path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 				logf("warn", fmt.Sprintf("failed to remove source sidecar %s: %s", filepath.Base(cs.path), chzzk.Redact(rmErr.Error())))
 			}
+		}
+	}
+
+	if group.SourceDir != "" && len(deletedInputKeys) > 0 {
+		if rmErr := os.Remove(group.SourceDir); rmErr == nil {
+			logf("debug", fmt.Sprintf("removed empty folder: %s", filepath.Base(group.SourceDir)))
 		}
 	}
 

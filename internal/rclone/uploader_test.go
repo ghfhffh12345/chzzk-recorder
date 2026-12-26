@@ -367,3 +367,48 @@ func TestUploaderDrainWakesAllIdleWorkers(t *testing.T) {
 		}
 	})
 }
+
+func TestUploaderOnUploadedCallback(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "good.ts")
+	empty := filepath.Join(dir, "empty.ts")
+	if err := os.WriteFile(good, []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(empty, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu   sync.Mutex
+		done []string
+	)
+	u, err := New(Config{
+		Dest:        "remote:chzzk",
+		RclonePath:  "go",
+		SkipProbe:   true,
+		Concurrency: 1,
+		Runner: func(_ context.Context, _ string, args []string) ([]byte, error) {
+			_ = os.Remove(args[len(args)-2])
+			return nil, nil
+		},
+		OnUploaded: func(localPath string) {
+			mu.Lock()
+			done = append(done, localPath)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	u.Enqueue(Task{LocalPath: good, RemoteFolder: "live (1)", LiveID: 1, Rendition: "1080p", Bytes: 2})
+	u.Enqueue(Task{LocalPath: empty, RemoteFolder: "live (1)", LiveID: 1, Rendition: "1080p", Bytes: 0})
+	if abandoned := u.Drain(context.Background()); abandoned != 0 {
+		t.Fatalf("expected 0 abandoned, got %d", abandoned)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Contains(done, good) || !slices.Contains(done, empty) {
+		t.Fatalf("expected OnUploaded for both files, got %v", done)
+	}
+}

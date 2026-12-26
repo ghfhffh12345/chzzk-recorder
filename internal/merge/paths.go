@@ -38,6 +38,10 @@ type Group struct {
 	LiveID    int64
 	Rendition string
 	Title     string
+	// OutputDir overrides the default output location when Options.OutputDir is empty.
+	OutputDir string
+	// SourceDir tracks a broadcast folder eligible for empty-directory removal after --delete-source.
+	SourceDir string
 }
 
 // DiscoverGroups builds merge groups from either a single directory or an explicit list of files.
@@ -111,7 +115,22 @@ func DiscoverGroups(targets []string, opts DiscoverOptions, onLog func(level, ms
 }
 
 func discoverDir(dir string, includePart bool, onLog func(level, msg string)) ([]Group, error) {
-	entries, err := os.ReadDir(dir)
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		absDir = filepath.Clean(dir)
+	}
+	if chzzkTimestampPrefix.MatchString(filepath.Base(absDir)) {
+		groups, err := discoverBroadcastSubdir(absDir, includePart, "", onLog)
+		if err != nil {
+			return nil, err
+		}
+		if len(groups) == 0 {
+			return nil, errors.New("no supported media files found in directory")
+		}
+		return groups, nil
+	}
+
+	entries, err := os.ReadDir(absDir)
 	if err != nil {
 		return nil, err
 	}
@@ -126,12 +145,25 @@ func discoverDir(dir string, includePart bool, onLog func(level, msg string)) ([
 	segGroups := make(map[segKey][]segItem)
 	var segOrder []segKey
 	var singles []Group
+	var subdirGroups []Group
 
 	for _, e := range entries {
+		name := e.Name()
+		full := filepath.Join(absDir, name)
 		if e.IsDir() {
+			if !chzzkTimestampPrefix.MatchString(name) {
+				continue
+			}
+			sg, serr := discoverBroadcastSubdir(full, includePart, absDir, onLog)
+			if serr != nil {
+				if onLog != nil {
+					onLog("warn", fmt.Sprintf("skipping subfolder %s: %s", name, serr.Error()))
+				}
+				continue
+			}
+			subdirGroups = append(subdirGroups, sg...)
 			continue
 		}
-		name := e.Name()
 		ext, isPart, ok := classifyMediaName(name)
 		if !ok {
 			continue
@@ -139,7 +171,6 @@ func discoverDir(dir string, includePart bool, onLog func(level, msg string)) ([
 		if isPart && !includePart {
 			continue
 		}
-		full := filepath.Join(dir, name)
 		info, ierr := e.Info()
 		if ierr != nil {
 			continue
@@ -173,7 +204,7 @@ func discoverDir(dir string, includePart bool, onLog func(level, msg string)) ([
 		})
 	}
 
-	groups := make([]Group, 0, len(segOrder)+len(singles))
+	groups := make([]Group, 0, len(segOrder)+len(singles)+len(subdirGroups))
 	for _, key := range segOrder {
 		items := segGroups[key]
 		sort.SliceStable(items, func(i, j int) bool {
@@ -192,6 +223,7 @@ func discoverDir(dir string, includePart bool, onLog func(level, msg string)) ([
 		})
 	}
 	groups = append(groups, singles...)
+	groups = append(groups, subdirGroups...)
 
 	sort.SliceStable(groups, func(i, j int) bool {
 		return naturalLess(filepath.Base(groups[i].Files[0]), filepath.Base(groups[j].Files[0]))
@@ -199,6 +231,66 @@ func discoverDir(dir string, includePart bool, onLog func(level, msg string)) ([
 	if len(groups) == 0 {
 		return nil, errors.New("no supported media files found in directory")
 	}
+	return groups, nil
+}
+
+// discoverBroadcastSubdir groups all non-empty supported chunks in a Chzzk broadcast
+// folder chronologically per container extension, even across reconnect prefixes.
+func discoverBroadcastSubdir(dir string, includePart bool, outputDir string, onLog func(level, msg string)) ([]Group, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	byExt := make(map[string][]string)
+	var extOrder []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		ext, isPart, ok := classifyMediaName(name)
+		if !ok {
+			continue
+		}
+		if isPart && !includePart {
+			continue
+		}
+		info, ierr := e.Info()
+		if ierr != nil {
+			continue
+		}
+		if info.Size() == 0 {
+			if onLog != nil {
+				onLog("warn", fmt.Sprintf("skipping empty file: %s", name))
+			}
+			continue
+		}
+		full := filepath.Join(dir, name)
+		abs, aerr := filepath.Abs(full)
+		if aerr != nil {
+			abs = filepath.Clean(full)
+		}
+		if _, exists := byExt[ext]; !exists {
+			extOrder = append(extOrder, ext)
+		}
+		byExt[ext] = append(byExt[ext], abs)
+	}
+	groups := make([]Group, 0, len(extOrder))
+	for _, ext := range extOrder {
+		files := byExt[ext]
+		sort.SliceStable(files, func(i, j int) bool {
+			return naturalLess(filepath.Base(files[i]), filepath.Base(files[j]))
+		})
+		groups = append(groups, Group{
+			BaseName:  deriveGroupBaseName(files),
+			Files:     files,
+			OutputDir: outputDir,
+			SourceDir: dir,
+		})
+	}
+	sort.SliceStable(groups, func(i, j int) bool {
+		return naturalLess(filepath.Base(groups[i].Files[0]), filepath.Base(groups[j].Files[0]))
+	})
 	return groups, nil
 }
 
