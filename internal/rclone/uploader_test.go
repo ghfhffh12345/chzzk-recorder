@@ -303,3 +303,67 @@ func TestExtraArgsListPassedVerbatim(t *testing.T) {
 		t.Fatalf("expected verbatim ExtraArgsList in %v", gotArgs)
 	}
 }
+
+func TestUploaderDrainWakesAllIdleWorkers(t *testing.T) {
+	t.Run("no_pending_tasks", func(t *testing.T) {
+		u, err := New(Config{
+			Dest:         "remote:chzzk",
+			RclonePath:   "go",
+			SkipProbe:    true,
+			Concurrency:  4,
+			DrainTimeout: 2 * time.Second,
+			Runner: func(_ context.Context, _ string, _ []string) ([]byte, error) {
+				return nil, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("New failed: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+
+		start := time.Now()
+		abandoned := u.Drain(context.Background())
+		elapsed := time.Since(start)
+		if abandoned != 0 {
+			t.Fatalf("expected 0 abandoned, got %d", abandoned)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("Drain hung waiting on idle workers: elapsed=%s", elapsed)
+		}
+	})
+
+	t.Run("single_task_with_idle_siblings", func(t *testing.T) {
+		dir := t.TempDir()
+		f := filepath.Join(dir, "only.ts")
+		if err := os.WriteFile(f, []byte("data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		u, err := New(Config{
+			Dest:         "remote:chzzk",
+			RclonePath:   "go",
+			SkipProbe:    true,
+			Concurrency:  4,
+			DrainTimeout: 2 * time.Second,
+			Runner: func(_ context.Context, _ string, _ []string) ([]byte, error) {
+				time.Sleep(25 * time.Millisecond)
+				_ = os.Remove(f)
+				return nil, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("New failed: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+		u.Enqueue(Task{LocalPath: f, RemoteFolder: "live (1)", LiveID: 1, Rendition: "1080p", Bytes: 4})
+
+		start := time.Now()
+		abandoned := u.Drain(context.Background())
+		elapsed := time.Since(start)
+		if abandoned != 0 {
+			t.Fatalf("expected 0 abandoned, got %d", abandoned)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("Drain hung waiting on idle sibling workers: elapsed=%s", elapsed)
+		}
+	})
+}

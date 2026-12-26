@@ -84,8 +84,10 @@ type Uploader struct {
 	pending     []*Task
 	inFlight    int
 	draining    bool
+	stopClosed  bool
 	abandoned   int
 	drainOnce   sync.Once
+	stopCh      chan struct{}
 	workersDone chan struct{}
 	notifyCh    chan struct{}
 	wg          sync.WaitGroup
@@ -174,6 +176,7 @@ func New(cfg Config) (*Uploader, error) {
 		baseCtx:      baseCtx,
 		baseCancel:   baseCancel,
 		seen:         make(map[string]struct{}),
+		stopCh:       make(chan struct{}),
 		workersDone:  make(chan struct{}),
 		notifyCh:     make(chan struct{}, 1),
 	}
@@ -374,6 +377,9 @@ func (u *Uploader) Drain(ctx context.Context) int {
 		u.mu.Lock()
 		u.draining = true
 		waiting := len(u.pending) + u.inFlight
+		if waiting == 0 {
+			u.closeStopLocked()
+		}
 		u.mu.Unlock()
 		u.notify()
 
@@ -452,6 +458,13 @@ func (u *Uploader) notify() {
 	}
 }
 
+func (u *Uploader) closeStopLocked() {
+	if !u.stopClosed {
+		u.stopClosed = true
+		close(u.stopCh)
+	}
+}
+
 func (u *Uploader) worker() {
 	defer u.wg.Done()
 	for {
@@ -481,6 +494,7 @@ func (u *Uploader) worker() {
 			continue
 		}
 		if u.draining && len(u.pending) == 0 && u.inFlight == 0 {
+			u.closeStopLocked()
 			u.mu.Unlock()
 			return
 		}
@@ -489,6 +503,8 @@ func (u *Uploader) worker() {
 		if earliest.IsZero() {
 			select {
 			case <-u.notifyCh:
+			case <-u.stopCh:
+				return
 			case <-u.baseCtx.Done():
 				return
 			}
@@ -502,6 +518,9 @@ func (u *Uploader) worker() {
 		select {
 		case <-timer.C:
 		case <-u.notifyCh:
+		case <-u.stopCh:
+			timer.Stop()
+			return
 		case <-u.baseCtx.Done():
 			timer.Stop()
 			return
@@ -517,6 +536,9 @@ func (u *Uploader) runTask(task *Task) {
 		u.inFlight--
 		if requeue {
 			u.pending = append(u.pending, task)
+		}
+		if u.draining && len(u.pending) == 0 && u.inFlight == 0 {
+			u.closeStopLocked()
 		}
 		u.mu.Unlock()
 		u.notify()
