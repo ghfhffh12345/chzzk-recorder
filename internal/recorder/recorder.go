@@ -102,9 +102,10 @@ type Recorder struct {
 
 	splitSecondsOverride int
 
-	logMu    sync.Mutex
-	progMu   sync.Mutex
-	lastProg Progress
+	logMu          sync.Mutex
+	progressActive bool
+	progMu         sync.Mutex
+	lastProg       Progress
 
 	folderMu        sync.Mutex
 	activeFolderKey string
@@ -291,6 +292,10 @@ func (r *Recorder) logf(level, format string, args ...any) {
 	msg := chzzk.Redact(fmt.Sprintf(format, args...))
 	ts := time.Now().Format("2006-01-02 15:04:05")
 	r.logMu.Lock()
+	if r.progressActive {
+		fmt.Fprintln(r.out)
+		r.progressActive = false
+	}
 	fmt.Fprintf(r.out, "%s [%s] %s\n", ts, strings.ToUpper(level), msg)
 	r.logMu.Unlock()
 }
@@ -1140,7 +1145,12 @@ func (r *Recorder) recordAttempt(
 	}
 
 	if !r.opts.Quiet {
-		fmt.Fprintln(r.out)
+		r.logMu.Lock()
+		if r.progressActive {
+			fmt.Fprintln(r.out)
+			r.progressActive = false
+		}
+		r.logMu.Unlock()
 	}
 
 	if splitSeconds > 0 && segTemplate != "" {
@@ -1452,6 +1462,7 @@ func (r *Recorder) readFFmpegProgress(rd io.Reader, tempPath, outDir, segTemplat
 		if !r.opts.Quiet {
 			r.logMu.Lock()
 			fmt.Fprintf(r.out, "\r[REC] time=%s  size=%s  bitrate=%s  speed=%s    ", outTimeStr, formatBytes(totalSize), bitrateStr, speedStr)
+			r.progressActive = true
 			r.logMu.Unlock()
 		}
 		clear(kv)
