@@ -1,100 +1,137 @@
-# chzzk-recorder (Go)
+# chzzk-recorder
 
-[munsy0227/Chzzk-Rekoda](https://github.com/munsy0227/Chzzk-Rekoda)의 치지직 라이브 감지·화질 선택·연속성/복구 아키텍처를 분석하여 순수 Go 표준 라이브러리와 FFmpeg 파이프만으로 동작하도록 재구현한 CLI 녹화기입니다.
+치지직(CHZZK) 라이브 방송을 자동으로 감지해 최고 화질로 녹화하는 CLI 도구입니다. [munsy0227/Chzzk-Rekoda](https://github.com/munsy0227/Chzzk-Rekoda)의 라이브 감지·화질 선택·연속성 복구 아키텍처를 바탕으로, 별도 런타임 없이 단일 실행 파일과 `ffmpeg`만으로 동작하도록 만들었습니다.
 
-## 요구 사항
+## 주요 기능
 
-- Go 1.24 이상 (빌드 시)
-- `ffmpeg` (`PATH`에 있거나 Windows에서는 실행 파일 기준 `ffmpeg/bin/ffmpeg.exe` 또는 `--ffmpeg`로 지정)
-- `ffprobe` (선택 사항: `--merge` 및 `merge` 서브커맨드의 스트림 호환성 검사·출력 검증·`--delete-source` 허용 시 필요)
+- **자동 대기 및 최고 화질 녹화**: 방송이 꺼져 있으면 대기하다가 켜지면 자동으로 녹화를 시작하고, 해상도 → FPS → 비트레이트 순으로 최고 화질을 고릅니다.
+- **끊김 복구 및 과거 구간 녹화**: CDN 장애나 네트워크 흔들림 시 한국 CDN → 과거 매니페스트 → Akamai 순으로 자동 복구하며, 가능한 경우 최대 1시간 전 구간(`--lookback`)부터 녹화할 수 있습니다.
+- **무손실 병합 및 타임스탬프 정리**: 재인코딩 없이(`-c copy`) 여러 녹화 파일의 타임스탬프를 0부터 깔끔하게 정리하고 하나로 합칩니다.
+- **`rclone` 클라우드 자동 업로드**: 녹화가 끝난 파일(단일·분할·병합본)과 제목 사이드카(`.txt`)를 원하는 원격 저장소로 자동 업로드·삭제합니다.
+- **크로스 플랫폼 단일 바이너리**: Windows, macOS, Linux(x64/ARM64)용 실행 파일을 바로 내려받아 사용할 수 있습니다.
 
-## 빌드
+## 다운로드 및 설치
 
-```powershell
-go build -o chzzk-recorder.exe ./cmd/chzzk-recorder
-```
+[Releases 페이지](https://github.com/ghfhffh12345/chzzk-recorder/releases)에서 운영체제와 아키텍처에 맞는 파일을 내려받아 압축을 해제하세요.
 
-## 사용법
+| 운영체제 | 아키텍처 | 파일명 |
+| --- | --- | --- |
+| Windows | x64 (`amd64`) | `chzzk-recorder_<버전>_windows_amd64.zip` |
+| Windows | ARM64 | `chzzk-recorder_<버전>_windows_arm64.zip` |
+| macOS | Apple Silicon (`arm64`) | `chzzk-recorder_<버전>_darwin_arm64.tar.gz` |
+| macOS | Intel (`amd64`) | `chzzk-recorder_<버전>_darwin_amd64.tar.gz` |
+| Linux | x64 (`amd64`) | `chzzk-recorder_<버전>_linux_amd64.tar.gz` |
+| Linux | ARM64 | `chzzk-recorder_<버전>_linux_arm64.tar.gz` |
+
+압축을 풀면 실행 파일(`chzzk-recorder` / `chzzk-recorder.exe`), `README.md`, `config.example.json`이 바로 들어 있습니다. 무결성 확인이 필요하면 같은 릴리즈의 `checksums.txt`(SHA-256)로 검증할 수 있습니다.
+
+### 필요한 프로그램
+
+- **`ffmpeg` (필수)**: `PATH`에 등록되어 있거나 `--ffmpeg` 옵션으로 경로를 지정할 수 있습니다. Windows에서는 실행 파일 기준 `ffmpeg/bin/ffmpeg.exe`도 자동으로 찾습니다.
+- **`ffprobe` (선택)**: `--merge` 및 `merge` 명령의 스트림 호환성 검사, 출력 길이 검증, `--delete-source` 안전 삭제를 사용할 때 필요합니다.
+- **`rclone` (선택)**: `--rclone-dest` 자동 업로드 기능을 사용할 때 필요합니다.
+
+## 빠른 시작
+
+채널 URL 또는 채널 ID만 넘겨 실행하면 됩니다.
+
+**Windows (PowerShell)**
 
 ```powershell
 .\chzzk-recorder.exe "https://chzzk.naver.com/live/6ccaebc2569f62344c6fc257f8f2b9ad"
 ```
 
-별도 옵션 없이 실행하면 자동으로 가장 높은 화질(해상도 → FPS → 비트레이트 순)을 선택해 현재 폴더에 `[YYYY-MM-DD HH_MM_SS] 채널명 방송제목.ts`로 녹화합니다. 방송이 꺼져 있으면 대기하다가 켜지면 자동으로 녹화를 시작하고, `Ctrl+C`로 종료하면 `.part` 파일을 안전하게 마무리해 저장합니다.
+**macOS / Linux**
 
-### 주요 옵션
+```bash
+./chzzk-recorder "https://chzzk.naver.com/live/6ccaebc2569f62344c6fc257f8f2b9ad"
+```
+
+별도 옵션을 주지 않으면 현재 폴더에 `[YYYY-MM-DD HH_MM_SS] 채널명 방송제목.ts` 형식으로 저장됩니다. 녹화 도중 `Ctrl+C`를 한 번 누르면 임시 `.part` 파일을 안전하게 마무리해 저장하고, 후처리(`--merge`)나 `rclone` 업로드가 켜져 있다면 끝까지 진행합니다. 한 번 더 누르면 즉시 중단합니다.
+
+### 자주 쓰는 예시
+
+```powershell
+# 저장 폴더, 화질, 형식 지정
+.\chzzk-recorder.exe -o "D:\recordings" -q 1080p60 -f mkv "https://chzzk.naver.com/live/<채널ID>"
+
+# 1시간 단위로 파일 분할
+.\chzzk-recorder.exe --split 1h "https://chzzk.naver.com/live/<채널ID>"
+
+# 가능한 경우 방송 30분 전 구간부터 녹화 시작
+.\chzzk-recorder.exe --lookback 30m "https://chzzk.naver.com/live/<채널ID>"
+
+# 방송 종료 후 무손실 MP4로 자동 병합하고 검증 후 원본 삭제
+.\chzzk-recorder.exe --merge --merge-format mp4 --delete-source "https://chzzk.naver.com/live/<채널ID>"
+
+# 녹화 완료 파일을 rclone 원격 저장소로 자동 이동
+.\chzzk-recorder.exe --split 1h --rclone-dest "gdrive:chzzk" "https://chzzk.naver.com/live/<채널ID>"
+
+# 오프라인이거나 현재 방송이 끝나면 대기하지 않고 종료
+.\chzzk-recorder.exe --once "https://chzzk.naver.com/live/<채널ID>"
+```
+
+## 옵션 안내
+
+시간 값은 Go duration 형식(`0s`, `30s`, `10m`, `1h` 등)을 사용합니다.
+
+### 녹화 기본
 
 | 옵션 | 기본값 | 설명 |
 | --- | --- | --- |
 | `-o`, `--output` | `.` | 저장 폴더 |
 | `-f`, `--format` | `ts` | 출력 형식 (`ts`, `mkv`, `webm`) |
 | `-q`, `--quality` | `best` | 화질 (`best`, `1080p60`, `720p60`, `480p`, `360p`, `144p` 등) |
-| `--split` | `0s` | 파일 분할 주기 (Go duration, 예: `10m`, `1h`; `0s`면 단일 파일, 1분 단위 정수배 필수) |
-| `--lookback` | `0s` | 가능한 경우 과거 구간부터 녹화 (Go duration, 예: `1h`, `30m`, 최대 1시간) |
+| `--split` | `0s` | 파일 분할 주기 (`0s`면 단일 파일, 1분 단위 정수배 필수) |
+| `--lookback` | `0s` | 가능한 경우 과거 구간부터 녹화 (최대 `1h`) |
 | `--wait` | `true` | 오프라인 대기 및 방송 종료 후 다음 방송 자동 대기 |
 | `--once` | `false` | 오프라인이거나 현재 방송 종료 시 바로 종료 |
-| `--poll-interval` | `60s` | 오프라인 상태 확인 주기 (Go duration, `0` 초과 필수) |
-| `--duration` | `0s` | 최대 녹화 시간 (Go duration, 예: `30s`, `10m`; `0s`면 무제한) |
-| `--threads` | `2` | LL-HLS 부분 조각 프리페치 동시성 (1–10) |
-| `--nid-aut`, `--nid-ses` | 환경 변수 | 성인/멤버십 방송용 네이버 쿠키 (`CHZZK_NID_AUT`, `CHZZK_NID_SES`) |
-| `--config` | `./config.json` | 설정 파일 경로 (`--config` 지정 시 `./config.json` 대체, `--config=""`면 자동 로드 비활성화) |
-| `--continuity-report` | `""` | URL·쿠키가 제외된 연속성·업로드 이벤트 JSONL 저장 경로 |
-| `--ffmpeg` | `PATH` | `ffmpeg` 실행 파일 경로 지정 |
-| `--ffprobe` | `PATH` | `ffprobe` 실행 파일 경로 지정 (`--merge` 호환성 검사 및 검증용) |
-| `--merge` | `false` | 방송(`LiveID`) 종료 및 중단 시 무손실(`-c copy`) 타임스탬프 정규화·통합 자동 실행 |
-| `--merge-format` | `""` | 자동 통합 출력 컨테이너 (`ts`, `mkv`, `mp4`, `webm`; 빈 값이면 입력 형식 유지) |
-| `--delete-source` | `false` | `ffprobe` 검증 완료 후 원본 파일 삭제 (`--merge` 필수) |
-| `--rclone-dest` | `""` | 녹화 완료 파일을 업로드·삭제할 rclone 목적지 (`remote:path`, `--split 0s` 및 `--split >= 1m` 모두 지원) |
-| `--rclone` | `PATH` | `rclone` 실행 파일 경로 지정 |
-| `--rclone-config` | `""` | 선택적 `rclone.conf` 경로 (`--config` 전달) |
-| `--rclone-args` | `""` | 추가 `rclone` 플래그 (예: `"--bwlimit 10M --tpslimit 4"`) |
-| `--rclone-concurrency` | `2` | `rclone` 병렬 업로드 워커 수 |
-| `--rclone-timeout` | `5m` | 종료 시 잔여 업로드 대기 상한 (`0s`이면 무제한, 대기 중 `Ctrl+C` 재입력 시 즉시 중단) |
-| `-v`, `--verbose` | `false` | 상세 로그 출력 (URL 및 쿠키는 자동 마스킹) |
-| `--quiet` | `false` | 진행률 및 설정 로드 안내 출력 숨김 (오류는 계속 출력) |
+| `--poll-interval` | `60s` | 오프라인 상태 확인 주기 (`0s` 초과 필수) |
+| `--duration` | `0s` | 최대 녹화 시간 (`0s`면 무제한) |
+| `--threads` | `2` | LL-HLS 부분 조각 프리페치 동시성 (`1`–`10`) |
 
-### 설정 파일 (`config.json`)
-
-실행한 작업 디렉토리에 `config.json`이 있으면 별도 플래그 없이 자동으로 반영됩니다. [`config.example.json`](config.example.json)을 복사해 사용할 수 있으며, 모든 필드는 선택 사항입니다.
-
-- **우선순위**: `CLI 플래그` > `환경 변수 (CHZZK_NID_AUT, CHZZK_NID_SES)` > `config.json` > `내장 기본값` (쿠키는 `NID_AUT`/`NID_SES` 키별 독립 병합)
-- **`--config` 동작**: `--config <path>`를 지정하면 `./config.json` 대신 해당 파일만 읽습니다. `--config=""`로 지정하면 자동 로드를 건너뜁니다.
-- **알 수 없는 키**: 경고 없이 무시되므로 기존 Chzzk-Rekoda `config.json`(쿠키 등)과 호환됩니다.
-- **오류 처리**: JSON 문법 오류나 유효하지 않은 값은 즉시 오류 종료하며, 오류 메시지에는 원본 JSON이나 쿠키 값이 노출되지 않습니다.
-- **시간 값**: `split`, `lookback`, `poll_interval`, `duration`, `rclone.timeout`은 모두 Go duration 문자열(`"0s"`, `"30s"`, `"10m"`, `"1h"`)을 사용합니다.
-- **`rclone.args`**: 문자열 배열(`["--bwlimit", "10M"]`, argv로 직접 전달)과 단일 문자열(`"--bwlimit 10M --tpslimit 4"`)을 모두 허용합니다.
-- **상대 경로**: `output`, `rclone.config`, `continuity_report`는 `config.json`이 있는 디렉토리 기준으로 해석됩니다. `ffmpeg`, `merge.ffprobe`, `rclone.path`는 경로 구분자가 포함된 상대 경로일 때만 같은 기준으로 해석되고, `"ffmpeg"`·`"ffprobe"`·`"rclone"` 같은 단순 이름은 `PATH`에서 탐색합니다.
-
-### 수동 정규화·통합 (`merge` 서브커맨드)
-
-기존에 녹화된 단일 파일 또는 분할 파일을 재인코딩 없이(`-c copy`) 타임스탬프를 0부터 단조 증가하도록 정규화하고 하나로 통합합니다.
-
-```powershell
-# 분할 파일 자동 그룹화 통합 (동일 '[YYYY-MM-DD HH_MM_SS] 채널 제목' 접두사 기준)
-.\chzzk-recorder.exe merge "D:\recordings"
-
-# 재연결 등으로 시각 접두사가 다른 파일들을 명시적 순서로 통합 + MP4 리먹싱
-.\chzzk-recorder.exe merge -f mp4 -o "D:\merged" "part1.ts" "part2.ts"
-
-# 자연 정렬 + 미완성 .part 포함 + ffprobe 검증 후 원본 삭제
-.\chzzk-recorder.exe merge --sort natural --include-part --delete-source "seg_2.ts" "seg_10.ts"
-```
+### 자동 병합
 
 | 옵션 | 기본값 | 설명 |
 | --- | --- | --- |
-| `-o`, `--output` | 입력 폴더 | 출력 저장 폴더 (`config.json`의 `output`은 상속하지 않음) |
-| `-f`, `--format` | 입력 형식 | 출력 컨테이너 (`ts`, `mkv`, `mp4`, `webm`; 빈 값이면 입력 형식 유지) |
-| `--ffmpeg` | `PATH` | `ffmpeg` 실행 파일 경로 |
-| `--ffprobe` | `PATH` | `ffprobe` 실행 파일 경로 (없으면 경고 후 통합은 시도하되 `--delete-source`는 차단) |
-| `--delete-source` | `false` | `ffprobe` 스트림·길이 검증 통과 시 원본 파일 및 미참조 `.txt` 사이드카 삭제 |
-| `--include-part` | `false` | 미완성 `.part` 파일 포함 |
-| `--sort` | `input` | 명시적 파일 목록 정렬 (`input`, `natural`) |
-| `--config` | `./config.json` | 설정 파일 경로 (`--config=""`면 자동 로드 비활성화) |
-| `--continuity-report` | `""` | `kind: "merge"` JSONL 이벤트 저장 경로 |
-| `-v`, `--verbose`, `--quiet` | `false` | 로그 수준 설정 |
+| `--merge` | `false` | 방송 종료 및 중단 시 무손실(`-c copy`) 타임스탬프 정규화·병합 자동 실행 |
+| `--merge-format` | `""` | 병합 출력 형식 (`ts`, `mkv`, `mp4`, `webm`; 비워 두면 입력 형식 유지) |
+| `--delete-source` | `false` | `ffprobe` 검증 통과 후 원본 파일 삭제 (`--merge` 필수) |
+| `--ffprobe` | `PATH` | `ffprobe` 실행 파일 경로 지정 |
 
-- **호환성 보호**: 코덱·해상도·오디오 파라미터가 바뀌면 연속 호환 구간별로 `_part1`, `_part2`로 나누어 무손실 통합하고 경고를 출력합니다.
-- **시그널 및 `rclone` 연동**: 녹화 중 `--merge` 활성 시 첫 `Ctrl+C`는 녹화를 중단하고 후처리·업로드를 진행하며, 두 번째 `Ctrl+C`는 임시 `.part`를 삭제하고 즉시 중단합니다. `--merge`와 `--rclone-dest`를 함께 사용하면 실시간 분할 업로드 대신 통합·정규화 완료본(및 `.txt` 사이드카)만 업로드합니다.
+### 클라우드 업로드 (`rclone`)
+
+| 옵션 | 기본값 | 설명 |
+| --- | --- | --- |
+| `--rclone-dest` | `""` | 녹화 완료 파일을 업로드·삭제할 목적지 (`remote:path`, `--split 0s`와 `>= 1m` 모두 지원) |
+| `--rclone` | `PATH` | `rclone` 실행 파일 경로 지정 |
+| `--rclone-config` | `""` | `rclone.conf` 경로 지정 |
+| `--rclone-args` | `""` | 추가 `rclone` 옵션 (예: `"--bwlimit 10M --tpslimit 4"`) |
+| `--rclone-concurrency` | `2` | 병렬 업로드 워커 수 |
+| `--rclone-timeout` | `5m` | 종료 시 남은 업로드 대기 상한 (`0s`면 무제한) |
+
+### 인증 · 설정 · 로그 · 기타
+
+| 옵션 | 기본값 | 설명 |
+| --- | --- | --- |
+| `--nid-aut`, `--nid-ses` | 환경 변수 | 성인·멤버십 방송용 네이버 쿠키 (`CHZZK_NID_AUT`, `CHZZK_NID_SES`) |
+| `--config` | `./config.json` | 설정 파일 경로 (지정 시 `./config.json` 대체, `--config=""`면 자동 로드 끔) |
+| `--ffmpeg` | `PATH` | `ffmpeg` 실행 파일 경로 지정 |
+| `--continuity-report` | `""` | URL·쿠키가 제외된 연속성·업로드·병합 이벤트 JSONL 저장 경로 |
+| `-v`, `--verbose` | `false` | 상세 로그 출력 (URL 및 쿠키는 자동 마스킹) |
+| `--quiet` | `false` | 진행률 및 설정 로드 안내 숨김 (오류는 계속 출력) |
+| `--version` | - | 버전 정보 출력 후 종료 (`version` 서브커맨드도 동일) |
+
+## 설정 파일 (`config.json`)
+
+매번 옵션을 입력하기 번거롭다면 [`config.example.json`](config.example.json)을 `config.json`으로 복사해 실행 폴더에 두세요. 모든 항목은 선택 사항입니다.
+
+- **우선순위**: `CLI 옵션` > `환경 변수 (CHZZK_NID_AUT, CHZZK_NID_SES)` > `config.json` > `기본값` (쿠키는 `NID_AUT`/`NID_SES`를 따로 병합합니다.)
+- **`--config` 사용법**: `--config <경로>`로 다른 파일을 지정할 수 있고, `--config=""`로 주면 현재 폴더의 `config.json` 자동 로드를 건너뜁니다.
+- **기존 설정 호환**: 알 수 없는 키는 경고 없이 무시하므로 기존 Chzzk-Rekoda `config.json`을 그대로 옮겨 쓸 수 있습니다.
+- **상대 경로 기준**: `output`, `rclone.config`, `continuity_report`는 `config.json`이 있는 폴더 기준으로 해석됩니다. `ffmpeg`, `merge.ffprobe`, `rclone.path`는 경로 구분자가 포함된 상대 경로일 때만 같은 기준으로 해석되며, `"ffmpeg"` 같은 단순 이름은 `PATH`에서 찾습니다.
+- **`rclone.args`**: 배열(`["--bwlimit", "10M"]`)과 단일 문자열(`"--bwlimit 10M --tpslimit 4"`) 모두 사용할 수 있습니다.
+- **안전한 오류 출력**: JSON 문법 오류나 잘못된 값이 있으면 즉시 종료하며, 오류 메시지에는 원본 JSON이나 쿠키 값이 노출되지 않습니다.
 
 ```json
 {
@@ -133,19 +170,46 @@ go build -o chzzk-recorder.exe ./cmd/chzzk-recorder
 }
 ```
 
-## 구조
+## 기존 녹화 파일 병합 (`merge`)
 
-- `internal/config`: `config.json` 자동 탐색(`--config` 대체 및 `--config=""` 비활성화), Chzzk-Rekoda 호환 파싱(알 수 없는 키 무시), 비밀값 비노출 오류 포맷, Go duration·필드 검증, 설정 디렉토리 기준 상대 경로 해석
-- `internal/chzzk`: 라이브 URL/채널 ID 파싱, v3 `live-detail` API 클라이언트(쿠키는 `api.chzzk.naver.com/service/` HTTPS 요청에만 부착, 리디렉션 차단), HLS/LL-HLS/`p2pPath` 기반 과거 매니페스트 추출, 한국 CDN → Akamai 프로브 경로 생성 및 우선순위 정렬
-- `internal/hls`: 마스터·미디어(HLS/LL-HLS) M3U8 파서, 최고 화질/지정 화질 선택, AVC/HEVC 코덱 계열 검증
-- `internal/media`: MPEG-TS(188바이트 `0x47` 동기 바이트) 및 ISO-BMFF(fMP4) 박스 경계 무결성 검사기, AES-128-CBC 복호화
-- `internal/buffer`: 256 MiB / 120초 상한의 디스크 기반 검증 세그먼트 버퍼 (SHA-256 무결성 검증, 원자적 쓰기)
-- `internal/continuity`: 단일 API 갱신, 2초 헤지·2초 과거 조회 예산·90초 복구 기한, 한국 현재 → 한국 과거 → Akamai 복구, LL-HLS 부분 조각 프리페치·병합(실패 시 전체 세그먼트 폴백), 불연속/초기화 변경 경계 처리 및 재개 체크포인트
-- `internal/report`: URL·쿠키·원격 경로가 없는 연속성·`rclone` 업로드·통합(`merge`) JSONL 이벤트 기록기
-- `internal/rclone`: 완료된 녹화 파일(단일/분할/통합본)과 `.txt` 사이드카를 `rclone moveto`로 병렬 업로드·삭제하고, 지수 백오프 재시도·종료 drain·진단 마스킹을 처리하는 업로더
-- `internal/merge`: 무손실(`-c copy`) 타임스탬프 정규화·`concat` 통합, `ffprobe` 기반 호환성 분리(`_part1`/`_part2`) 및 길이 검증, 폴더 자동 그룹화·자연 정렬, 원자적 `.part` 교체·`.txt` 사이드카 정리
-- `internal/recorder`: 안전한 파일명/원격 폴더명 생성(예약어·금지 문자·255바이트 UTF-8 절단 및 원본 제목 `.txt` 사이드카), FFmpeg 파이프 먹싱/실시간 `-segment_list` 완료 감지/진행률 파싱/원자적 `.part` 리네임, `LiveID`별 자동 후처리(`merge`), 지수 백오프 재연결
-- `cmd/chzzk-recorder`: CLI 엔트리포인트
+이미 녹화해 둔 파일이나 분할 파일을 재인코딩 없이(`-c copy`) 타임스탬프를 0부터 정리해 하나로 합칠 수 있습니다.
+
+```powershell
+# 폴더 안의 분할 파일을 방송 접두사 기준으로 자동 그룹화해 병합
+.\chzzk-recorder.exe merge "D:\recordings"
+
+# 여러 파일을 지정한 순서로 병합하고 MP4로 저장
+.\chzzk-recorder.exe merge -f mp4 -o "D:\merged" "part1.ts" "part2.ts"
+
+# 자연 정렬 + 미완성 .part 포함 + ffprobe 검증 후 원본 삭제
+.\chzzk-recorder.exe merge --sort natural --include-part --delete-source "seg_2.ts" "seg_10.ts"
+```
+
+| 옵션 | 기본값 | 설명 |
+| --- | --- | --- |
+| `-o`, `--output` | 입력 폴더 | 출력 저장 폴더 (`config.json`의 `output`은 상속하지 않음) |
+| `-f`, `--format` | 입력 형식 | 출력 형식 (`ts`, `mkv`, `mp4`, `webm`; 비워 두면 입력 형식 유지) |
+| `--ffmpeg` | `PATH` | `ffmpeg` 실행 파일 경로 |
+| `--ffprobe` | `PATH` | `ffprobe` 실행 파일 경로 (없으면 경고 후 병합은 시도하되 `--delete-source`는 차단) |
+| `--delete-source` | `false` | `ffprobe` 스트림·길이 검증 통과 시 원본 파일과 더 이상 쓰이지 않는 `.txt` 파일 삭제 |
+| `--include-part` | `false` | 미완성 `.part` 파일 포함 |
+| `--sort` | `input` | 명시적 파일 목록 정렬 방식 (`input`, `natural`) |
+| `--config` | `./config.json` | 설정 파일 경로 (`--config=""`면 자동 로드 끔) |
+| `--continuity-report` | `""` | 병합 이벤트(`kind: "merge"`) JSONL 저장 경로 |
+| `-v`, `--verbose`, `--quiet` | `false` | 로그 수준 설정 |
+
+> 방송 도중 해상도나 코덱 등 스트림 사양이 바뀌면 무손실 병합을 유지하기 위해 호환 구간별로 `_part1`, `_part2`로 나누어 저장하고 경고를 출력합니다.
+
+## 자주 묻는 질문
+
+- **성인·멤버십 방송이 녹화되지 않아요.**
+  네이버 로그인 쿠키(`NID_AUT`, `NID_SES`)를 환경 변수(`CHZZK_NID_AUT`, `CHZZK_NID_SES`), `config.json`, 또는 `--nid-aut`/`--nid-ses` 옵션으로 설정하세요. 쿠키는 치지직 API(`api.chzzk.naver.com/service/`) 요청에만 전송되며 CDN 요청이나 로그에는 노출되지 않습니다.
+- **`--merge`와 `--rclone-dest`를 함께 쓰면 어떻게 되나요?**
+  실시간 분할 업로드 대신 방송이 끝나고 병합·정규화가 성공한 뒤 최종 결과물(및 `.txt` 파일)만 업로드합니다.
+- **방송 제목이 너무 길면 어떻게 되나요?**
+  OS 파일명 길이 제한(255바이트)에 맞춰 자동으로 자르고, 원본 제목을 담은 `.txt` 파일을 같은 이름으로 함께 저장합니다(`rclone` 업로드 시에도 같이 이동합니다).
+- **버전은 어떻게 확인하나요?**
+  `chzzk-recorder --version` 또는 `chzzk-recorder version`을 실행하세요.
 
 ## 주의사항
 

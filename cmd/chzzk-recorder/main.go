@@ -21,13 +21,38 @@ import (
 	"chzzk-recorder/internal/report"
 )
 
+// version is injected at release build time via -ldflags "-X main.version=<version>".
+var version = "dev"
+
+var errShowVersion = errors.New("version requested")
+
+func formatVersion() string {
+	v := strings.TrimSpace(version)
+	if v == "" {
+		return "chzzk-recorder dev"
+	}
+	return "chzzk-recorder " + v
+}
+
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "version" {
+		if len(os.Args) > 2 {
+			fmt.Fprintf(os.Stderr, "Usage: %s version\n", os.Args[0])
+			os.Exit(2)
+		}
+		fmt.Fprintln(os.Stdout, formatVersion())
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "merge" {
 		os.Exit(runMergeCommand(os.Args[2:], os.Stderr))
 	}
 
 	opts, loadedConfig, exitCode, err := resolveOptions(os.Args[1:], os.Getenv, os.Stderr)
 	if err != nil {
+		if errors.Is(err, errShowVersion) {
+			fmt.Fprintln(os.Stdout, formatVersion())
+			return
+		}
 		if exitCode == 0 {
 			os.Exit(0)
 		}
@@ -353,6 +378,7 @@ func resolveOptions(args []string, getenv func(string) string, errOut io.Writer)
 		reportPath        string
 		verbose           bool
 		quiet             bool
+		showVersion       bool
 	)
 
 	fs := flag.NewFlagSet("chzzk-recorder", flag.ContinueOnError)
@@ -389,9 +415,10 @@ func resolveOptions(args []string, getenv func(string) string, errOut io.Writer)
 	fs.BoolVar(&verbose, "v", false, "Enable verbose debug logging (alias for --verbose; URLs and cookies stay redacted)")
 	fs.BoolVar(&verbose, "verbose", false, "Enable verbose debug logging (URLs and cookies stay redacted)")
 	fs.BoolVar(&quiet, "quiet", false, "Suppress progress output (errors still logged)")
+	fs.BoolVar(&showVersion, "version", false, "Print version information and exit")
 
 	fs.Usage = func() {
-		fmt.Fprintf(errOut, "Usage:\n  %s [flags] <chzzk-live-url-or-channel-id>\n  %s merge [flags] <files-or-directory>\n\n", os.Args[0], os.Args[0])
+		fmt.Fprintf(errOut, "Usage:\n  %s [flags] <chzzk-live-url-or-channel-id>\n  %s merge [flags] <files-or-directory>\n  %s version\n\n", os.Args[0], os.Args[0], os.Args[0])
 		fmt.Fprintf(errOut, "If ./config.json exists in the working directory, it is loaded automatically unless --config is set.\n")
 		fmt.Fprintf(errOut, "Precedence: CLI flags > env vars > config.json > built-in defaults.\n\n")
 		fmt.Fprintf(errOut, "Example:\n  %s \"https://chzzk.naver.com/live/6ccaebc2569f62344c6fc257f8f2b9ad\"\n\nFlags:\n", os.Args[0])
@@ -403,6 +430,9 @@ func resolveOptions(args []string, getenv func(string) string, errOut io.Writer)
 			return recorder.Options{}, "", 0, err
 		}
 		return recorder.Options{}, "", 2, err
+	}
+	if showVersion {
+		return recorder.Options{}, "", 0, errShowVersion
 	}
 	if fs.NArg() != 1 {
 		fs.Usage()

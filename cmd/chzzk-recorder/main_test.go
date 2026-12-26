@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -289,5 +290,37 @@ func TestMergeConfigAndSubcommandOptions(t *testing.T) {
 	}
 	if mopts.OutputDir != "out" || mopts.Format != "mkv" || mopts.DeleteSource || !mopts.IncludePart || mopts.Sort != "natural" || len(mopts.Targets) != 2 {
 		t.Fatalf("unexpected overridden merge subcommand opts: %+v", mopts)
+	}
+}
+
+func TestVersionFlagAndFormatter(t *testing.T) {
+	chdirTemp(t)
+	// Broken config.json must not block --version.
+	if err := os.WriteFile("config.json", []byte(`{invalid`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stderr bytes.Buffer
+	for _, arg := range []string{"--version", "-version"} {
+		_, loaded, code, err := resolveOptions([]string{arg}, nil, &stderr)
+		if !errors.Is(err, errShowVersion) || code != 0 || loaded != "" {
+			t.Fatalf("%s: expected errShowVersion with exit 0 and no config load, got loaded=%q code=%d err=%v", arg, loaded, code, err)
+		}
+	}
+
+	orig := version
+	t.Cleanup(func() { version = orig })
+
+	version = "dev"
+	if got := formatVersion(); got != "chzzk-recorder dev" {
+		t.Fatalf("formatVersion()=%q want %q", got, "chzzk-recorder dev")
+	}
+	version = "0.1.0"
+	if got := formatVersion(); got != "chzzk-recorder 0.1.0" {
+		t.Fatalf("formatVersion()=%q want %q", got, "chzzk-recorder 0.1.0")
+	}
+	version = "   "
+	if got := formatVersion(); got != "chzzk-recorder dev" {
+		t.Fatalf("formatVersion()=%q want %q", got, "chzzk-recorder dev")
 	}
 }

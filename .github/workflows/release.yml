@@ -1,0 +1,234 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: Validate and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Validate release tag
+        id: meta
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid SemVer release tag '$TAG' (expected vX.Y.Z or vX.Y.Z-prerelease)"
+            exit 1
+          fi
+          version="${TAG#v}"
+          prerelease="false"
+          if [[ "$TAG" == *-* ]]; then
+            prerelease="true"
+          fi
+          {
+            echo "version=$version"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg rclone
+
+      - name: Run go vet and tests
+        run: |
+          go vet ./...
+          go test ./...
+
+  build:
+    name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            ext: tar.gz
+            bin: chzzk-recorder
+          - goos: linux
+            goarch: arm64
+            ext: tar.gz
+            bin: chzzk-recorder
+          - goos: darwin
+            goarch: amd64
+            ext: tar.gz
+            bin: chzzk-recorder
+          - goos: darwin
+            goarch: arm64
+            ext: tar.gz
+            bin: chzzk-recorder
+          - goos: windows
+            goarch: amd64
+            ext: zip
+            bin: chzzk-recorder.exe
+          - goos: windows
+            goarch: arm64
+            ext: zip
+            bin: chzzk-recorder.exe
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build and package archive
+        id: package
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: '0'
+          VERSION: ${{ needs.test.outputs.version }}
+          EXT: ${{ matrix.ext }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          archive="chzzk-recorder_${VERSION}_${GOOS}_${GOARCH}.${EXT}"
+          stage_dir="$(mktemp -d)"
+          trap 'rm -rf "$stage_dir"' EXIT
+          mkdir -p dist
+
+          go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o "${stage_dir}/${BIN}" ./cmd/chzzk-recorder
+          test -s "${stage_dir}/${BIN}"
+
+          if [[ "$GOOS" == "linux" && "$GOARCH" == "amd64" ]]; then
+            want="chzzk-recorder ${VERSION}"
+            got_flag="$("${stage_dir}/${BIN}" --version)"
+            got_cmd="$("${stage_dir}/${BIN}" version)"
+            if [[ "$got_flag" != "$want" || "$got_cmd" != "$want" ]]; then
+              echo "::error::Unexpected version output (want '$want', --version='$got_flag', version='$got_cmd')"
+              exit 1
+            fi
+          fi
+
+          cp README.md config.example.json "${stage_dir}/"
+
+          if [[ "$EXT" == "tar.gz" ]]; then
+            tar --sort=name --owner=0 --group=0 --numeric-owner -C "${stage_dir}" -czf "dist/${archive}" "${BIN}" README.md config.example.json
+          else
+            if ! command -v zip >/dev/null 2>&1; then
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends zip
+            fi
+            (cd "${stage_dir}" && zip -X -q -9 "${GITHUB_WORKSPACE}/dist/${archive}" "${BIN}" README.md config.example.json)
+          fi
+
+          test -s "dist/${archive}"
+          echo "archive=${archive}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate build provenance attestation
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/${{ steps.package.outputs.archive }}
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/${{ steps.package.outputs.archive }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: Publish GitHub Release
+    needs:
+      - test
+      - build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: chzzk-recorder_*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate checksums and verify assets
+        run: |
+          cd dist
+          shopt -s nullglob
+          archives=(chzzk-recorder_*.tar.gz chzzk-recorder_*.zip)
+          shopt -u nullglob
+
+          if [[ "${#archives[@]}" -ne 6 ]]; then
+            echo "::error::Expected 6 release archives, found ${#archives[@]}"
+            exit 1
+          fi
+
+          mapfile -t sorted_archives < <(printf '%s\n' "${archives[@]}" | LC_ALL=C sort)
+          sha256sum -- "${sorted_archives[@]}" > checksums.txt
+          cat checksums.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ needs.test.outputs.prerelease }}
+          REPO: ${{ github.repository }}
+        run: |
+          shopt -s nullglob
+          assets=(dist/chzzk-recorder_*.tar.gz dist/chzzk-recorder_*.zip dist/checksums.txt)
+          shopt -u nullglob
+
+          if [[ "${#assets[@]}" -ne 7 ]]; then
+            echo "::error::Expected 7 release assets (6 archives + checksums.txt), found ${#assets[@]}"
+            exit 1
+          fi
+
+          release_flags=(
+            --repo "$REPO"
+            --verify-tag
+            --generate-notes
+            --title "$TAG"
+          )
+          if [[ "$PRERELEASE" == "true" ]]; then
+            release_flags+=(--prerelease)
+          fi
+
+          gh release create "$TAG" "${assets[@]}" "${release_flags[@]}"
